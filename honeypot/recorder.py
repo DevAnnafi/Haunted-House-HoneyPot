@@ -107,6 +107,14 @@ class Recorder:
 
         return True
 
+    def last_seq(self, session_id: UUID) -> int | None:
+        # The sequence number of the session's most recent event, so a detection
+        # can point at the event that triggered it (R5.6).
+        state = self._sessions.get(session_id)
+        if state is None or state.next_seq == 0:
+            return None
+        return state.next_seq - 1
+
     def _flush(self, state: _SessionState, username: str | None, auth_succeeded: bool) -> None:
         row = SessionRow(
             session_id=state.session_id,

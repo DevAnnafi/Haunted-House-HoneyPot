@@ -41,6 +41,10 @@ class AuthPolicy:
             self.demo_password.encode("utf-8", "surrogatepass"),
         )
 
+    def is_listed(self, username: str, password: str) -> bool:
+        # A weak pair from credentials.toml, as opposed to the demo login.
+        return (username, password) in self.credentials_pairs
+
     def fingerprint(self, password: str) -> str:
         return hmac.new(
             self.fingerprint_key, password.encode("utf-8", "surrogatepass"), hashlib.sha256

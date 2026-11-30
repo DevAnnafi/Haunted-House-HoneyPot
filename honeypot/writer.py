@@ -6,7 +6,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
 from honeypot.recorder import Recorder
-from shared.events import EventRow, QueueItem, SessionClose, SessionRow
+from shared.events import EventRow, EventType, QueueItem, SessionClose, SessionRow
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +66,19 @@ async def _write(conn: AsyncConnection, item: QueueItem) -> None:
                 Jsonb(item.payload),
             ),
         )
+        if item.event_type == EventType.DETECTION:
+            # Same transaction as the event, so a detection never exists without it.
+            await conn.execute(
+                "INSERT INTO detections (session_id, event_seq, rule_id, technique_id,"
+                " detected_at) VALUES (%s, %s, %s, %s, %s)",
+                (
+                    item.session_id,
+                    item.payload["event_seq"],
+                    item.payload["rule_id"],
+                    item.payload["technique_id"],
+                    item.occurred_at,
+                ),
+            )
         await conn.execute(
             "SELECT pg_notify('honeypot_events', %s)",
             (json.dumps({"session_id": str(item.session_id), "seq": item.seq}),),

@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import asyncssh
 
+from honeypot import attack
 from honeypot.auth import AuthPolicy
 from honeypot.haunt import HauntState
 from honeypot.limits import AdmissionController
@@ -50,6 +51,14 @@ class HoneypotServer(asyncssh.SSHServer):
         if not self._recorder.record(self._session_id, event_type, payload):
             if self._conn is not None:
                 self._conn.close()
+
+    def _detect(self, rule: attack.Rule) -> None:
+        # Tags the event just recorded (an auth attempt) with an ATT&CK technique.
+        if self._session_id is None:
+            return
+        event_seq = self._recorder.last_seq(self._session_id)
+        if event_seq is not None:
+            self._record(EventType.DETECTION, attack.detection_payload(rule, event_seq))
 
     def _expire(self, reason: EndReason) -> None:
         log.info("SESSION TIMEOUT ip=%s reason=%s", self._client_ip, reason)
@@ -147,11 +156,16 @@ class HoneypotServer(asyncssh.SSHServer):
         )
 
         if success:
+            # The demo login is ours, so only a listed weak pair counts as an attack.
+            if self._auth.is_listed(username, password):
+                self._detect(attack.AUTH_VALID)
             if self._session_id is not None:
                 self._recorder.authenticated(self._session_id, username)
             return True
 
         self._failed_attempts += 1
+        if self._failed_attempts == attack.BRUTE_FORCE_FAILURES:
+            self._detect(attack.AUTH_BRUTE)
         if self._failed_attempts >= MAX_FAILED_ATTEMPTS:
             log.warning(
                 "AUTH LIMIT ip=%s failures=%d closing",

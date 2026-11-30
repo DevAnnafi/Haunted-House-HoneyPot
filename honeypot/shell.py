@@ -9,7 +9,7 @@ from uuid import UUID
 
 import asyncssh
 
-from honeypot import haunt
+from honeypot import attack, haunt
 from honeypot.commands.engine import CommandResult, Context, execute, home_dir
 from honeypot.recorder import Recorder
 from honeypot.vfs import Node, VirtualFS
@@ -115,6 +115,20 @@ class _SessionRecording:
             return None
         return template.apply(self.haunt, ctx, result, turn)
 
+    def command(self, line: str) -> bool:
+        # Records the command, then a detection for each ATT&CK rule it matches (R5.5).
+        if not self.record(EventType.COMMAND, {"line": line}):
+            return False
+        if self._session_id is None:
+            return True
+        event_seq = self._recorder.last_seq(self._session_id)
+        if event_seq is None:
+            return True
+        for rule in attack.tag_command(line):
+            if not self.record(EventType.DETECTION, attack.detection_payload(rule, event_seq)):
+                return False
+        return True
+
     def output(self, result: CommandResult) -> bool:
         # The raw output is the evidence; safe_text makes it safe to store.
         return self.record(
@@ -143,7 +157,7 @@ async def run_exec(
         process.exit(1)
         return
 
-    if not rec.record(EventType.COMMAND, {"line": command}):
+    if not rec.command(command):
         return
     # Exec runs one command, so it can raise the level but never gets an event.
     if not rec.update_haunt(command):
@@ -201,7 +215,7 @@ async def run_interactive(
                 )
                 continue
 
-            if not rec.record(EventType.COMMAND, {"line": cmd}):
+            if not rec.command(cmd):
                 return
 
             if cmd == "exit":
