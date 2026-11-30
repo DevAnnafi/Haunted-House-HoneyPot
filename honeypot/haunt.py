@@ -2,10 +2,10 @@ import random
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from honeypot.commands.engine import CommandResult, Context, home_dir
-from honeypot.vfs import Node
+from honeypot.vfs import Node, normalize_path
 
 SENSITIVE_MARKERS = (
     "/etc/shadow",
@@ -31,6 +31,8 @@ COOLDOWN_SECONDS = 15.0
 EVENT_CHANCE = {1: 0.3, 2: 0.5, 3: 0.7}
 PROMPT_MUTATION_TURNS = 3
 PREVIOUS_USER = "deploy"
+SYSLOG_PATH = "/var/log/syslog"
+FUTURE_LOG_MINUTES = 7
 
 _SPLIT = re.compile(r"[\s;|&<>()`$]+")
 _UNSAFE_NAME_CHARS = re.compile(r"[^a-z0-9]+")
@@ -223,6 +225,41 @@ def _l1_03_apply(
     return result
 
 
+def _l1_02_trigger(ctx: Context, turn: Turn) -> bool:
+    words = turn.line.split()
+    syslog = ctx.vfs.resolve("/", SYSLOG_PATH)
+    return (
+        bool(words)
+        and words[0] == "cat"
+        # Any argument that is the syslog, however it's written ("syslog" from /var/log too).
+        and any(normalize_path(ctx.cwd, arg) == SYSLOG_PATH for arg in words[1:])
+        and syslog is not None
+        and syslog.kind == "file"
+    )
+
+
+def _l1_02_apply(
+    _state: HauntState, ctx: Context, result: CommandResult, turn: Turn
+) -> CommandResult:
+    # A log line from a few minutes in the future, added to the file too,
+    # so the next cat still shows it (state consistency, design.md §7.3 rule 4).
+    syslog = ctx.vfs.resolve("/", SYSLOG_PATH)
+    if syslog is None or syslog.kind != "file":
+        return result
+    t = turn.wall_time + timedelta(minutes=FUTURE_LOG_MINUTES)
+    entry = (
+        # Same format as the template's entries (Ubuntu 24.04 rsyslog).
+        f"{t.isoformat(timespec='microseconds')} {ctx.hostname} "
+        "CRON[4121]: (root) CMD (/usr/lib/observerd --resume)\n"
+    )
+    separator = "" if syslog.content.endswith("\n") or not syslog.content else "\n"
+    syslog.content += separator + entry
+    syslog.size = None
+    if result.exit_status != 0:
+        return result
+    return replace(result, stdout=result.stdout + separator + entry)
+
+
 def _l2_01_apply(
     _state: HauntState, ctx: Context, result: CommandResult, turn: Turn
 ) -> CommandResult:
@@ -296,6 +333,7 @@ def _always(_ctx: Context, _turn: Turn) -> bool:
 
 TEMPLATES: tuple[Template, ...] = (
     Template("L1-01", 1, lambda _ctx, turn: _first_word(turn.line) == "ls", _l1_01_apply),
+    Template("L1-02", 1, _l1_02_trigger, _l1_02_apply),
     Template("L1-03", 1, _l1_03_trigger, _l1_03_apply),
     Template("L2-01", 2, lambda ctx, _turn: _home_node(ctx) is not None, _l2_01_apply),
     Template("L2-02", 2, lambda _ctx, turn: _first_word(turn.line) == "whoami", _l2_02_apply),
