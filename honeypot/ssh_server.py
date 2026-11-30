@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import asyncssh
 
 from honeypot.auth import AuthPolicy
+from honeypot.haunt import HauntState
 from honeypot.limits import AdmissionController
 from honeypot.recorder import Recorder
 from shared.events import EndReason, EventType
@@ -40,6 +41,7 @@ class HoneypotServer(asyncssh.SSHServer):
         self._idle_timer: asyncio.TimerHandle | None = None
         self._lifetime_timer: asyncio.TimerHandle | None = None
         self._closed = False
+        self._haunt = HauntState()
 
     def _record(self, event_type: EventType, payload: dict[str, Any]) -> None:
         # Fail closed (R5.11): a session that can't be recorded is ended.
@@ -87,9 +89,10 @@ class HoneypotServer(asyncssh.SSHServer):
         self._touch()
 
         self._session_id = uuid4()
-        # The shell reads both: the session ID for recording, and touch to report
-        # activity so an active interactive session isn't closed as idle.
-        conn.set_extra_info(session_id=self._session_id, touch=self._touch)
+        # The shell reads all three: the session ID for recording, touch to report
+        # activity so an active session isn't closed as idle, and the haunt state,
+        # whose final level goes into the session row.
+        conn.set_extra_info(session_id=self._session_id, touch=self._touch, haunt=self._haunt)
         self._recorder.start(self._session_id, self._client_ip, peer[1], None)
         self._record(EventType.CONNECT, {})
 
@@ -105,7 +108,7 @@ class HoneypotServer(asyncssh.SSHServer):
             self._admitted = False
         if self._session_id is not None:
             reason = self._end_reason or EndReason.DISCONNECT
-            self._recorder.end(self._session_id, reason, 0)
+            self._recorder.end(self._session_id, reason, self._haunt.level)
             self._session_id = None
 
     def begin_auth(self, username: str) -> bool:
