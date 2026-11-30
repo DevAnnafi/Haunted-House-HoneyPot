@@ -145,10 +145,20 @@ Each component lists its **responsibility**, **interface** (main classes and fun
 
 - **Responsibility:** compute the haunting level and choose haunting events.
 - **Interface:**
-  - `HauntState`: `level` (0–3), `score`, `last_event_at`.
-  - `update(state, session, command, now) -> HauntState`: applies time and command-count thresholds plus behavior scores; never lowers the level (R3.5).
-  - `maybe_event(state, context, now, rng) -> HauntEvent | None`: returns an event only if the 15 s cooldown has passed (R3.10).
-  - `clock` and `rng` are injected, so tests are deterministic (R3.11).
+  - `HauntState`: `level` (0–3), `score`, `last_event_at` (the `elapsed_seconds` of the last event, or `None`), `fired` (the template IDs already used in this session), and `prompt_turns` (how many more prompts L3-01 still changes).
+  - `Turn`: a frozen dataclass the shell builds for each command: `line`, `elapsed_seconds` (monotonic seconds since authentication, the same number passed to `update`), and `wall_time` (a timezone-aware datetime, used only to stamp files the haunting creates).
+  - `Template`: a frozen dataclass with `template_id`, `level`, `trigger(ctx, turn) -> bool`, and `apply(state, ctx, result, turn) -> CommandResult`. `TEMPLATES` is the tuple of implemented templates.
+  - `update(state, line, elapsed_seconds, command_count) -> HauntState`: a pure function of its arguments. It does no I/O and reads no clock, session, or global state. It adds `score_command(line)` to `state.score`, then raises `state.level` to the maximum of three levels: the time level (`elapsed_seconds` against 60 / 120 / 240), the count level (`command_count` against 5 / 10 / 20), and the score level (`state.score` against 3 / 6 / 10). The level never decreases (R3.5) and never exceeds 3. It updates the `state` it is given and returns that same object.
+  - **The shell supplies the inputs.** It starts a monotonic clock (`time.monotonic()`) when authentication succeeds, computes `elapsed_seconds` from it for each command, keeps the `command_count`, and passes both to `update`. `update` never reads the session or a clock.
+  - `maybe_event(state, ctx, turn, rng) -> Template | None`: chooses at most one template for the command just run. `ctx` is the session's command `Context` (its VFS, cwd, and username), and `rng` is a `random.Random`. It checks, in this order:
+    1. `state.level == 0`: return `None`.
+    2. Cooldown (R3.10): if `state.last_event_at` is set and `turn.elapsed_seconds - state.last_event_at < 15.0` (`COOLDOWN_SECONDS`), return `None`. The cooldown uses `turn.elapsed_seconds`, never `turn.wall_time` or a clock, so a test can set any time it likes. It is counted from the last event, and refused calls do not restart it.
+    3. Candidates: the templates whose `level <= state.level`, whose ID is not in `state.fired`, and whose `trigger(ctx, turn)` is true. If there are none, return `None`.
+    4. Chance: draw `rng.random()`. If it is `>= EVENT_CHANCE[state.level]`, return `None`, so events do not arrive like a timer. A failed draw changes nothing and does not start the cooldown.
+    5. Pick `rng.choice(candidates)`, add its ID to `state.fired`, set `state.last_event_at = turn.elapsed_seconds`, and return the template.
+  - `EVENT_CHANCE` is the chance that an allowed event fires, per current level: **L1 0.3, L2 0.5, L3 0.7**. The chance depends on `state.level`, not on the chosen template's level.
+  - The shell calls `update`, then `maybe_event`. If it gets a template, it records the `haunt_event` event (`template_id`, `level`) and then calls `template.apply(state, ctx, result, turn)`, which changes the session's VFS, the prompt state, or the result the attacker sees. Only `exec` skips `maybe_event`: one command can raise the level but never gets an event.
+  - `maybe_event` takes `turn` and `rng` as arguments, and `update` takes `elapsed_seconds` and `command_count` as plain numbers, so tests need no clock and are deterministic (R3.11). The same seed, state, and commands always give the same choices.
 - **Details:** section 7.
 - **Requirements:** R3.1–R3.11.
 
@@ -399,7 +409,39 @@ Redirection: `>` and `>>` after `echo` and any command producing stdout (R2.15).
 
 ## 7.3 Event Templates (R3.6)
 
-**Decision: 15 event templates, 5 per level.**
+**Decision: 15 event templates, 5 per level. Version 1 implements 9 of them, 3 per level, which meets R3.6 (at least 3 per level above 0).**
+
+### v1 scope
+
+`TEMPLATES` in `honeypot/haunt.py` holds these 9 templates, 3 for each of L1, L2, and L3.
+
+| ID | Fires on | Effect in v1 |
+|---|---|---|
+| L1-01 | the first word is `ls` | Adds an empty `.cache.old` to the current directory. It shows up on the next `ls -a`. |
+| L1-02 | the first word is `cat`, one of its arguments resolves (against the cwd, with `normalize_path`) to exactly `/var/log/syslog`, and that path is a file | Appends one syslog entry to the output and to the file. The entry is dated 7 minutes after `turn.wall_time`, in the same ISO 8601 format as the file's other entries (microseconds and `+00:00`), so the next `cat` shows it too. A failed `cat` keeps its output unchanged. |
+| L1-03 | `ls -l` or `ls -la` with no operand, in a directory that has a file this `ls` shows | Adds 512 to the displayed size of the first such file (sorted by name), so the next `ls -l` shows a different size for a file nobody touched. |
+| L2-01 | any command, if the user's home directory exists | Adds an empty file to the home directory, named after the command. See the filename rule below. |
+| L2-02 | the first word is `whoami` | This `whoami` prints `deploy` (or `admin` if the user is `deploy`), unless the command failed. |
+| L2-05 | `cat` of a path with a sensitive-file marker (the list in section 7.2) | Adds `.still_here` containing `You already looked here.` to the current directory. |
+| L3-01 | any command | The next 3 prompts show `still_here` in place of the directory. |
+| L3-03 | the command line contains `/var/log` and `/var/log` is a directory | Adds `/var/log/session.log` containing `SESSION ACTIVE: You have been here for HH:MM:SS.`, from `turn.elapsed_seconds`. |
+| L3-05 | any command | Adds `README.last` with the final message to the current directory. |
+
+**Rules every v1 template follows:**
+
+- **Files are never overwritten.** If a file or directory with the target name already exists, the template does nothing. A haunting adds things; it does not destroy the attacker's work. (L1-02 creates no file. It appends one line to an existing one.)
+- **L2-01 filename:** the lowercase command line, with every run of characters outside `a-z0-9` replaced by one `_`, stripped of leading and trailing `_`, cut to 32 characters, or `untitled` if nothing is left. The name only ever contains `[a-z0-9_]`, so attacker text cannot produce `..`, a slash, or a control character.
+- **Session only:** every change goes to the session's own VFS, prompt state, or output. Nothing touches the host.
+
+**The other 6 are deferred.** They are not implemented in v1, and each waits for something the shell or VFS does not have yet:
+
+| ID | Waits for |
+|---|---|
+| L1-04, L2-03, L3-04 | a `ps` command (they change `ps aux` output) |
+| L1-05 | VFS operations to create and remove a directory (a visible directory disappears) |
+| L2-04, L3-02 | a per-session command history the haunt engine can read |
+
+Until they exist, the rows in the tables below that are not in the v1 table above are design only.
 
 All events are fictional, occur entirely within the emulated SSH environment, and increase in intensity as the attacker's engagement level rises.
 
@@ -447,7 +489,7 @@ The environment appears aware of the session and begins addressing the attacker 
 4. **State Consistency:** Files, processes, and directory changes persist according to the simulated filesystem and process state unless an event explicitly reverses them.
 5. **Command Compatibility:** Events must work with the confirmed shell command set. No additional executable commands are required.
 6. **Session Isolation:** Events may reference commands and activity from the current session only, except for explicitly fictional historical artifacts.
-7. **Controlled Frequency:** Trigger at most one event per command, with a configurable cooldown to avoid overwhelming the session.
+7. **Controlled Frequency:** Trigger at most one event per command. Three checks keep events spaced out (section 3.8): a 15 s cooldown (`COOLDOWN_SECONDS`) measured with `turn.elapsed_seconds` from the last event, a per-level chance (L1 0.3, L2 0.5, L3 0.7), and no template firing twice.
 8. **Deterministic Testing:** Event selection must support a fixed random seed for reproducible tests.
 
 ### Safety Requirements (R3.9)
@@ -523,7 +565,7 @@ These properties must hold at all times and are verified by Hypothesis property-
 
 - **VFS limits never exceeded (R2.9):** no sequence of VFS operations can exceed any configured limit (entry count, file size, total size, depth). A rejected operation leaves the tree unchanged.
 - **Path confinement (R2.12):** for any path string — including inputs containing `..`, null bytes, or repeated slashes — VFS path resolution produces a node at or below the virtual root. The host filesystem is never consulted.
-- **Haunt level monotonicity (R3.5):** for any sequence of commands and elapsed times, the haunt level never decreases.
+- **Haunt level monotonicity (R3.5):** for any sequence of `(line, elapsed_seconds, command_count)` updates, the haunt level never decreases and stays between 0 and 3.
 - **Terminal output safety (R4.9, R6.10):** for any input text (including LLM output and attacker commands), the sanitized output contains no terminal control sequences.
 - **Auth log safety:** for any attacker-supplied username, the auth log line is exactly one line and contains no control sequences or unescaped special characters.
 
@@ -554,7 +596,7 @@ No attacker-visible error message ever reveals internal implementation details, 
 - **Property-based tests (Hypothesis), for every `[PBT]` criterion:**
   - R2.9: no sequence of VFS operations ever exceeds a limit, and rejected operations leave the tree unchanged.
   - R2.12: for any path string, resolution stays inside the virtual root.
-  - R3.5: for any sequence of commands and times, the haunt level never decreases.
+  - R3.5: for any sequence of `(line, elapsed_seconds, command_count)` updates, the haunt level never decreases and stays between 0 and 3.
   - R4.9 and R6.10: for any text, the sanitized output contains no control sequences.
   - Log lines: for any username, the auth log line is a single safe line (from the spike).
 - **Integration tests:** start the honeypot on port 0 and drive it with the asyncssh client (interactive and exec), as in the spike.

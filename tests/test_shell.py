@@ -19,7 +19,7 @@ from pathlib import Path
 import asyncssh
 import pytest
 
-from honeypot import shell
+from honeypot import haunt, shell
 from honeypot.auth import AuthPolicy
 from honeypot.commands.engine import CommandResult, Context
 from honeypot.limits import AdmissionController
@@ -853,3 +853,59 @@ async def test_r5_11_interactive_fails_closed_when_the_recording_cap_is_hit(tmp_
     assert rest == ""
     assert [t for t, _ in events_of(items)] == PRE_SHELL_EVENT_TYPES
     assert session_close(items).end_reason is EndReason.RECORDING_CAP
+
+
+# ---------------------------------------------------------------------------
+# Haunting over SSH (R3.8)
+# ---------------------------------------------------------------------------
+
+# Scores 3, 6, 8 and 10, so the level goes 1, 2, 2, 3 (design.md 7.1, 7.2).
+LEVEL_3_COMMANDS = [
+    "cat /etc/shadow",
+    "sudo -l",
+    "wget http://example.com/a.txt",
+    "grep -r secret /var/log",
+]
+
+
+async def test_r3_8_a_session_driven_to_level_3_records_level_and_event_and_the_final_level(
+    tmp_path, monkeypatch
+):
+    # Every allowed event fires, and the cooldown outlasts the test, so the one event this
+    # script produces is fixed: "sudo -l" is the first command at level 2 that fits a
+    # template, and L2-01 (home directory exists) is the only one that fits it.
+    monkeypatch.setattr(haunt, "EVENT_CHANCE", {1: 1.0, 2: 1.0, 3: 1.0})
+    monkeypatch.setattr(haunt, "COOLDOWN_SECONDS", 3600.0)
+    recorder = Recorder()
+    async with running_server(tmp_path, recorder) as port:
+        async with await connect(port) as conn:
+            process = await conn.create_process()
+            try:
+                assert await read_until(process, " ") == ROOT_PROMPT
+                for command in LEVEL_3_COMMANDS:
+                    process.stdin.write(command + "\n")
+                    await read_until(process, ROOT_PROMPT)
+                # The L2-01 file is in the session's own filesystem, named after "sudo -l".
+                assert await run_lines(process, "ls /root", ROOT_PROMPT) == (
+                    f"sudo_l\n{ROOT_PROMPT}"
+                )
+                process.stdin.write("exit\n")
+                result = await finish(process)
+                assert result.exit_status == 0
+            finally:
+                process.close()
+        items = await collect_session(recorder)
+
+    haunt_events = [
+        (event_type, payload)
+        for event_type, payload in events_of(items)
+        if event_type in (EventType.HAUNT_LEVEL, EventType.HAUNT_EVENT)
+    ]
+    assert haunt_events == [
+        (EventType.HAUNT_LEVEL, {"level": 1, "previous": 0}),
+        (EventType.HAUNT_LEVEL, {"level": 2, "previous": 1}),
+        (EventType.HAUNT_EVENT, {"template_id": "L2-01", "level": 2}),
+        (EventType.HAUNT_LEVEL, {"level": 3, "previous": 2}),
+    ]
+    assert session_close(items).final_haunt_level == 3
+    assert session_close(items).end_reason is EndReason.DISCONNECT

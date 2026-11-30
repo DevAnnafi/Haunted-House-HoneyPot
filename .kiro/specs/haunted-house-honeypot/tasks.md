@@ -150,27 +150,36 @@ Satisfies: R2.15.
 ## R3 — Progressive Haunting (Must)
 
 ### T3.1 — Haunt engine: state and escalation logic [dev]
-Implement `HauntState`, `update`, and escalation thresholds in `honeypot/haunt.py`. Time thresholds (60 s / 120 s / 240 s), command-count thresholds (5 / 10 / 20), and score-based thresholds (3→L1, 6→L2, 10→L3). Effective level is the maximum; never decreases. Inject `clock` and `rng`.
+Implement `HauntState`, `update`, and escalation thresholds in `honeypot/haunt.py`. Time thresholds (60 s / 120 s / 240 s), command-count thresholds (5 / 10 / 20), and score-based thresholds (3→L1, 6→L2, 10→L3). `update(state, line, elapsed_seconds, command_count) -> HauntState` is a pure function: no I/O, no clock, no session access. The shell tracks the elapsed time (from a monotonic clock started at authentication) and the command count, and passes them in. The level is the maximum of the time, count, and score levels and never decreases (R3.5). `maybe_event(state, ctx, turn, rng)` (T3.2) takes the command `Context`, a `Turn` (`line`, `elapsed_seconds`, `wall_time`), and a `random.Random` as arguments.
 Satisfies: R3.1, R3.2, R3.3, R3.4, R3.5.
 
 ### T3.2 — Haunt engine: event selection and templates [dev]
-Implement `maybe_event`, event template data, and the 15 templates (L1-01–L1-05, L2-01–L2-05, L3-01–L3-05) in `honeypot/haunt.py`. Enforce: level gating, no-repeat per session, 15 s cooldown, deterministic RNG seed.
-Satisfies: R3.6, R3.9, R3.10, R3.11.
+Implement `maybe_event(state, ctx, turn, rng) -> Template | None`, the `Template` data, and the event templates in `honeypot/haunt.py`. Enforce: level gating, no-repeat per session, at most one event per call, deterministic RNG seed, and two spacing rules: a 15 s cooldown measured with `turn.elapsed_seconds`, and a per-level chance (L1 0.3, L2 0.5, L3 0.7, `EVENT_CHANCE`).
+**v1 implements 9 of the 15 templates, 3 per level:** L1-01, L1-02, L1-03, L2-01, L2-02, L2-05, L3-01, L3-03, L3-05 (design.md section 7.3). The other 6 are deferred: L1-04, L2-03, and L3-04 need `ps`; L1-05 needs VFS mkdir/remove; L2-04 and L3-02 need a command history.
+Satisfies: R3.6 (3 templates per level, as required), R3.9, R3.10, R3.11.
 
 ### T3.3 — Haunt engine: VFS mutations and event logging [dev]
-Implement the VFS side effects for haunting events (file appearances, process list modifications, prompt mutation). All changes apply to the session's own VFS only. Wire recording of `haunt_level` and `haunt_event` events via the `Recorder` interface.
+Implement the VFS side effects for haunting events (file appearances, a changed file size, an altered `whoami` answer, prompt mutation; process list modifications wait for `ps`). Haunt files never overwrite existing ones. All changes apply to the session's own VFS only. Wire recording of `haunt_level` and `haunt_event` events via the `Recorder` interface.
 Satisfies: R3.7, R3.8.
 
 ### T3.4 — Tests: haunt engine property and unit tests [kiro]
 Write `tests/test_haunt.py`:
-- **[PBT] R3.5** — Hypothesis: for any sequence of `(command, elapsed_seconds)` pairs, the haunting level produced by `update` never decreases.
+- **[PBT] R3.5** — Hypothesis: for any sequence of `(line, elapsed_seconds, command_count)` updates, the haunting level produced by `update` never decreases and stays between 0 and 3.
 - Spot tests for each of the three time thresholds and three command-count thresholds.
 - Spot tests for each of the five behavioral triggers.
-- Verify all 15 event templates are reachable and do not repeat within a session.
-- Verify the 15 s cooldown prevents back-to-back events.
-- Verify deterministic output with a fixed RNG seed.
-- Verify no event references real IP or threatens real-world harm.
-Use `InMemoryRecorder` from T2.9.
+- Event tests (`maybe_event` and the 9 v1 templates), using `random.Random(seed)` and `EVENT_CHANCE` patched to 1.0 where an event must fire:
+  - No event at level 0, inside the cooldown (boundary at exactly 15 s, counted from `turn.elapsed_seconds`), or when no trigger fits; never more than one event per call.
+  - **[PBT]** No template fires twice in a session, over random command sequences.
+  - Each of the 9 templates: its trigger, its effect, and its selection through `maybe_event` (level gating included).
+  - **[PBT]** The L2-01 filename only contains `[a-z0-9_]`.
+  - Haunt files never overwrite an existing file or directory.
+  - **[PBT]** The same seed gives the same choices.
+- In `tests/test_shell.py`: an SSH session driven to level 3 records `haunt_level` and `haunt_event` events, and the close-out has `final_haunt_level` 3.
+- L1-02 specifically: it triggers only on `cat` of an argument that resolves against the cwd to exactly `/var/log/syslog` (so `syslog` from `/var/log` and `../var/log/syslog` from `/root` fire, `syslog.1` does not) and only if that file exists; its entry is dated 7 minutes after `turn.wall_time` in the file's ISO format; it is appended to both the output and the file; a failed `cat` keeps its output.
+- Every one of the 9 templates fires in at least one of the seeded sessions below.
+- **R3.9 safety:** over 300 seeded sessions with `EVENT_CHANCE` at 1.0 and the client IP 203.0.113.7 planted where it could leak (username, a log file, typed commands), no text the haunting adds (output, new file names and contents, appended log lines, the prompt) contains that IP, any IPv4 address, or a word from the blocklist (police, report, fbi, arrest, lawyer, location, your ip). No template, nor any haunt helper it calls, refers to `socket`, `subprocess`, or `os`, and the haunt module imports none of them.
+- The 6 deferred templates get their tests when they are implemented.
+The SSH test reads the events the real `Recorder` puts on its queue (`collect_session`), as the other recording tests do.
 Satisfies: R3.1–R3.11, R3.5 [PBT].
 
 ---
