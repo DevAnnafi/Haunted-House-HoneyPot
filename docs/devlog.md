@@ -379,3 +379,54 @@ SSH layer and shell complete and tested. Remaining before the early deployment (
 
 Caught up after being about a day behind: the entry point, Docker, and the VFS read side are done and tested. Remaining before the early deployment (Nov 22–24): VFS writes, core commands, the recorder, and egress restriction.
 
+# Devlog — November 27–29, 2026
+
+### Completed
+
+- **T8 session timeouts** (me, with Kiro's tests):
+  - An idle timer closes a session after 300 s without client activity (R8.4); a lifetime timer closes it 1,800 s after acceptance, however active it is (R8.5).
+  - The shell reports activity (each line, terminal resize, Ctrl+C) through a `touch` callback the server shares with it, so an active interactive session is never closed as idle.
+  - Timeouts set the session's end reason (`idle` or `lifetime`), and the close-out is written exactly once.
+- **T10.1 deployment:**
+  - A DigitalOcean Droplet (NYC1, 2 GB, Ubuntu 24.04, hostname `web-prod-01`).
+  - Admin SSH hardened before anything else: key-only, root login refused, moved to a high port, and allowed only from my IP by a DigitalOcean Cloud Firewall. Verified after a reboot.
+  - Docker, unattended security upgrades, the database schema with its four least-privilege roles (passwords read from a root-only file, never typed or printed), and the egress firewall (ADR-0007).
+  - All 19 egress and container-privilege checks passed on the real server, including IPv6, which the first version of the firewall didn't cover.
+- **Provider approval:** DigitalOcean requires written consent for security research on its network. I opened a ticket, answered their eight questions with the real rules and verified checks, and got approval on Nov 28, with conditions (below).
+- **Live on Nov 28, 23:05 ET.** The first visitor arrived within minutes: a scanner from `41.138.99.83` that opened two connections, read the banner, and left without trying to log in. Both sessions are in PostgreSQL with their end reasons.
+- **T3 haunt engine (R3)** (me, with Kiro's tests):
+  - `score_command` scores each command line in five categories (sensitive files, enumeration, credential search, privilege escalation, download or execute). It scores the raw line, so `;` chains that the parser rejects still count.
+  - `update` sets the level (0–3) to the highest of the time, command-count, and score levels. It never goes down (R3.5).
+  - Nine event templates, three per level (R3.6): a hidden `.cache.old` appearing, a file's size changing between two `ls -l`, a syslog entry dated seven minutes in the future, a file named after the attacker's last command, `whoami` answering `deploy`, `.still_here` after reading a secret, the prompt turning into `still_here`, a session log stating exactly how long they've been there, and `README.last`.
+  - At most one event per command, a 15 s cooldown, no repeats, and a random chance per level (30%, 50%, 70%) so hauntings don't arrive on a schedule.
+  - Wired into the shell and recorder: `haunt_level` and `haunt_event` events, and the real `final_haunt_level` in each session row.
+- **Tests:** 703 passing, including a property test that the level never decreases, a test that all nine templates can fire, and an R3.9 safety test.
+
+### Design decisions
+
+- **Ask the provider first.** Running a honeypot without the host's consent could get the account closed mid-hackathon, with the data. DigitalOcean's conditions now constrain the project: the Droplet stays dedicated to the honeypot; no outbound traffic from the honeypot (IPv4 or IPv6, including DNS); SFTP, SCP, downloads and malware collection stay disabled; no plaintext passwords; abuse reports answered within 24 hours; contact them before exposing the dashboard or making any other material change; end by January 31, 2027, and destroy the Droplet within 30 days. So the LLM fallback (R4) stays out of this deployment.
+- **The firewall fails closed at boot.** The egress unit is `RequiredBy=docker.service`: if it can't apply its rules, Docker doesn't start. An outage is acceptable; a honeypot with open egress is not.
+- **The haunt engine takes time and randomness as arguments** (`elapsed_seconds`, `rng`), and the shell owns the clock and the count. The engine reads no clock and no session, so tests are exact and deterministic (R3.11).
+- **The server owns the haunt state,** shared with the shell the same way as `touch`, so the level reaches the session row when the connection closes, however it closes.
+- **Only nine of the fifteen templates for v1.** The other six need `ps`, VFS writes, or per-session command history. Nine still meets R3.6 (at least three per level).
+- **Haunt files never overwrite anything,** and the file named after a command keeps only `a–z`, `0–9` and `_`, so attacker text can never produce a path, `..`, or a control character.
+
+### Lessons and surprises
+
+- **A late callback can resurrect a timer.** After a connection closed, the shell could still report activity and re-arm the idle timer for a session that no longer existed. A `_closed` flag set first in `connection_lost` fixed it.
+- **sshd's drop-in files are read in order, and the first value wins**, except `Port`, where every line counts. That's why the hardening file is named `00-hardening.conf`.
+- **IPv6 is a second internet.** The first firewall only covered IPv4; the honeypot's network now blocks IPv6 on its bridge too.
+- **Kiro caught a design document that had drifted from the code** (`update`'s signature), and a substring bug: `cat /var/log/syslog.1` triggered the syslog event. Matching the resolved path instead also caught `cat syslog` from inside `/var/log`.
+- **A mutation test proves a property test.** Kiro ran the R3.5 test against an `update` that overwrites the level instead of keeping the maximum, and it failed, so the test really checks something.
+- **Windows PowerShell 5.1 has no `&&`,** and `;` runs the next command even after a failure, which is how a commit went in with ruff failing (again). Fixed by amending before pushing.
+
+### Next steps
+
+1. The ATT&CK tagger (R5.5–R5.7).
+2. Email DigitalOcean about the haunt engine and the dashboard, then deploy both.
+3. The dashboard API and UI (Kiro builds most of the UI).
+4. `docs/kiro-usage.md`, the demo video, and the Devpost submission (due Dec 4, 2:00 PM PT).
+
+### Status
+
+The honeypot is live, recording real traffic under the provider's approval. The haunt engine is complete and tested, but not deployed yet. Five days left: tagger, dashboard, and the video.
