@@ -27,7 +27,7 @@ from honeypot.recorder import Recorder
 from honeypot.shell import MAX_COMMAND_BYTES, handle_process
 from honeypot.ssh_server import create_honeypot_server
 from honeypot.vfs import load_template
-from shared.events import EndReason, EventType
+from shared.events import EndReason, EventRow, EventType
 from tests.recorder_helpers import collect_session, events_of, session_close, session_row
 
 # Obviously fake test-only values.
@@ -660,14 +660,24 @@ async def test_r2_10_concurrent_sessions_do_not_share_cwd(tmp_path):
 # Recording (R5): events on the recorder's queue
 # ---------------------------------------------------------------------------
 
-PRE_SHELL_EVENT_TYPES = [EventType.CONNECT, EventType.AUTH_ATTEMPT]
+# The login events. root/123456 is a listed weak pair, so the server tags the successful
+# auth_attempt (seq 1) with AUTH-VALID (T1078.003) before the shell starts.
+PRE_SHELL_EVENT_TYPES = [EventType.CONNECT, EventType.AUTH_ATTEMPT, EventType.DETECTION]
+AUTH_VALID_PAYLOAD = {
+    "rule_id": "AUTH-VALID",
+    "technique_id": "T1078.003",
+    "technique_name": "Valid Accounts: Local Accounts",
+    "event_seq": 1,
+}
+FIRST_SHELL_SEQ = 3  # connect 0, auth_attempt 1, detection 2
 
 
 def shell_events(items):
-    """Events after connect and auth_attempt, as (type, payload) pairs."""
+    """Events after connect, auth_attempt and the AUTH-VALID detection, as (type, payload)."""
     events = events_of(items)
-    assert [t for t, _ in events[:2]] == PRE_SHELL_EVENT_TYPES
-    return events[2:]
+    assert [t for t, _ in events[:3]] == PRE_SHELL_EVENT_TYPES
+    assert events[2] == (EventType.DETECTION, AUTH_VALID_PAYLOAD)
+    return events[3:]
 
 
 async def test_r5_exec_records_command_and_output(tmp_path):
@@ -796,14 +806,15 @@ def recorded_size(payload: dict) -> int:
     return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
 
-def cap_that_admits_only_connect_and_auth(tmp_path: Path) -> int:
-    """A session_cap_bytes that fits connect and auth_attempt but not the first command."""
+def cap_that_admits_only_the_login_events(tmp_path: Path) -> int:
+    """A session_cap_bytes that fits connect, auth_attempt and the AUTH-VALID detection, but
+    not the first command."""
     auth_payload = {
         "username": LISTED_USER,
         "result": "success",
         "fingerprint": make_policy(tmp_path).fingerprint(LISTED_PASS),
     }
-    cap = recorded_size({}) + recorded_size(auth_payload) + 1
+    cap = recorded_size({}) + recorded_size(auth_payload) + recorded_size(AUTH_VALID_PAYLOAD) + 1
     assert recorded_size({"line": "echo hello"}) > 1
     return cap
 
@@ -817,7 +828,7 @@ async def read_all(stream: asyncssh.SSHReader) -> str:
 
 
 async def test_r5_11_exec_fails_closed_when_the_recording_cap_is_hit(tmp_path, execute_spy):
-    recorder = Recorder(session_cap_bytes=cap_that_admits_only_connect_and_auth(tmp_path))
+    recorder = Recorder(session_cap_bytes=cap_that_admits_only_the_login_events(tmp_path))
     async with running_server(tmp_path, recorder) as port:
         async with await connect(port) as conn:
             process = await conn.create_process("echo hello")
@@ -836,7 +847,7 @@ async def test_r5_11_exec_fails_closed_when_the_recording_cap_is_hit(tmp_path, e
 
 
 async def test_r5_11_interactive_fails_closed_when_the_recording_cap_is_hit(tmp_path, execute_spy):
-    recorder = Recorder(session_cap_bytes=cap_that_admits_only_connect_and_auth(tmp_path))
+    recorder = Recorder(session_cap_bytes=cap_that_admits_only_the_login_events(tmp_path))
     async with running_server(tmp_path, recorder) as port:
         async with await connect(port) as conn:
             process = await conn.create_process()
@@ -909,3 +920,73 @@ async def test_r3_8_a_session_driven_to_level_3_records_level_and_event_and_the_
     ]
     assert session_close(items).final_haunt_level == 3
     assert session_close(items).end_reason is EndReason.DISCONNECT
+
+
+# ---------------------------------------------------------------------------
+# ATT&CK detections over SSH (R5.5, R5.6)
+# ---------------------------------------------------------------------------
+
+
+async def test_r5_5_exec_records_a_detection_right_after_the_command_it_tags(tmp_path):
+    recorder = Recorder()
+    async with running_server(tmp_path, recorder) as port:
+        async with await connect(port) as conn:
+            result = await asyncio.wait_for(conn.run("whoami", check=False), CLIENT_TIMEOUT)
+            assert result.stdout == "root\n"
+        items = await collect_session(recorder)
+
+    assert shell_events(items) == [
+        (EventType.COMMAND, {"line": "whoami"}),
+        (
+            EventType.DETECTION,
+            {
+                "rule_id": "DISC-USER",
+                "technique_id": "T1033",
+                "technique_name": "System Owner/User Discovery",
+                "event_seq": FIRST_SHELL_SEQ,
+            },
+        ),
+        (EventType.OUTPUT, {"stdout": "root\n", "stderr": "", "exit_status": 0}),
+    ]
+
+
+async def test_r5_6_interactive_detections_point_at_the_command_that_triggered_them(tmp_path):
+    recorder = Recorder()
+    lines = ["whoami", "echo hi", "ls /etc", "cat /etc/shadow"]
+    async with running_server(tmp_path, recorder) as port:
+        async with await connect(port) as conn:
+            process = await conn.create_process()
+            try:
+                assert await read_until(process, " ") == ROOT_PROMPT
+                for line in lines:
+                    process.stdin.write(line + "\n")
+                    await read_until(process, ROOT_PROMPT)
+                process.stdin.write("exit\n")
+                await finish(process)
+            finally:
+                process.close()
+        items = await collect_session(recorder)
+
+    rows = {row.seq: row for row in items if isinstance(row, EventRow)}
+    detections = [row for row in rows.values() if row.event_type is EventType.DETECTION]
+    # The first detection is the login's AUTH-VALID. The rest tag shell commands.
+    assert detections[0].payload == AUTH_VALID_PAYLOAD
+    tagged = []
+    for detection in detections[1:]:
+        command = rows[detection.payload["event_seq"]]
+        assert command.event_type is EventType.COMMAND
+        # The detection is recorded straight after the command it tags.
+        assert detection.seq == command.seq + 1
+        tagged.append(
+            (
+                command.payload["line"],
+                detection.payload["rule_id"],
+                detection.payload["technique_id"],
+            )
+        )
+    # "echo hi" matches no rule, so it has no detection.
+    assert tagged == [
+        ("whoami", "DISC-USER", "T1033"),
+        ("ls /etc", "DISC-FILE", "T1083"),
+        ("cat /etc/shadow", "CRED-DUMP", "T1003.008"),
+    ]

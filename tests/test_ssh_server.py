@@ -505,6 +505,32 @@ async def test_r8_8_setup_timeout_closes_unauthenticated_connection(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def auth_valid_payload(event_seq: int) -> dict[str, object]:
+    return {
+        "rule_id": "AUTH-VALID",
+        "technique_id": "T1078.003",
+        "technique_name": "Valid Accounts: Local Accounts",
+        "event_seq": event_seq,
+    }
+
+
+def auth_brute_payload(event_seq: int) -> dict[str, object]:
+    return {
+        "rule_id": "AUTH-BRUTE",
+        "technique_id": "T1110.001",
+        "technique_name": "Brute Force: Password Guessing",
+        "event_seq": event_seq,
+    }
+
+
+def failed_attempt(policy: AuthPolicy, username: str = "attacker", password: str = "wrong"):
+    return {
+        "username": username,
+        "result": "failure",
+        "fingerprint": policy.fingerprint(password),
+    }
+
+
 async def test_r5_connect_auth_attempt_and_session_row_use_fingerprint_never_password(
     module_policy,
 ):
@@ -533,8 +559,10 @@ async def test_r5_connect_auth_attempt_and_session_row_use_fingerprint_never_pas
             EventType.AUTH_ATTEMPT,
             {"username": LISTED_USER, "result": "success", "fingerprint": fp(LISTED_PASS)},
         ),
+        # A listed weak pair is tagged AUTH-VALID, pointing at the auth_attempt above (seq 2).
+        (EventType.DETECTION, auth_valid_payload(2)),
     ]
-    assert [i.seq for i in items if isinstance(i, EventRow)] == [0, 1, 2]
+    assert [i.seq for i in items if isinstance(i, EventRow)] == [0, 1, 2, 3]
     assert items[-1] is session_close(items)
     assert session_close(items).end_reason is EndReason.DISCONNECT
     for password in (wrong_password, LISTED_PASS):
@@ -553,9 +581,13 @@ async def test_r8_7_five_failed_passwords_end_the_session_with_auth_failures(mod
     row = session_row(items)
     assert row.auth_succeeded is False
     assert row.username is None
-    assert [event_type for event_type, _ in events_of(items)] == [
-        EventType.CONNECT,
-        *[EventType.AUTH_ATTEMPT] * MAX_FAILED_ATTEMPTS,
+    # AUTH-BRUTE comes straight after the 3rd failure (seq 3) and only once, so the 4th and
+    # 5th attempts follow it without another detection.
+    assert events_of(items) == [
+        (EventType.CONNECT, {}),
+        *[(EventType.AUTH_ATTEMPT, failed_attempt(module_policy)) for _ in range(3)],
+        (EventType.DETECTION, auth_brute_payload(3)),
+        *[(EventType.AUTH_ATTEMPT, failed_attempt(module_policy)) for _ in range(2)],
     ]
     assert session_close(items).end_reason is EndReason.AUTH_FAILURES
 
@@ -589,6 +621,7 @@ async def test_r5_real_connection_records_session_row_connect_and_auth_attempt(t
             EventType.AUTH_ATTEMPT,
             {"username": LISTED_USER, "result": "success", "fingerprint": fingerprint},
         ),
+        (EventType.DETECTION, auth_valid_payload(1)),
     ]
     assert LISTED_PASS not in repr(items)
     assert session_close(items).end_reason is EndReason.DISCONNECT

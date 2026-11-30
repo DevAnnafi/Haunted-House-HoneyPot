@@ -226,7 +226,10 @@ Implement the PostgreSQL-backed `Recorder` in `honeypot/recorder.py`, conforming
 Satisfies: R5.1–R5.4, R5.8, R5.10, R5.11, R5.12, R8.9.
 
 ### T5.3 — ATT&CK tagger [dev]
-Implement `Rule`, `tag`, and the 15 initial rules in `honeypot/attack.py` (at least 10 required; all 15 are defined). Wire `tag` to run after each command event and produce `detection` events.
+Implement `Rule`, `Command`, `tag_command(line) -> list[Rule]`, and `detection_payload(rule, event_seq)` in `honeypot/attack.py` (at least 10 rules required). There are 15 command rule IDs (CRED-FILE has two techniques, so 16 table rows) plus the two authentication rules, 17 rule IDs in all (design.md section 3.10). Wiring:
+- The shell records one `detection` event per matching rule straight after the `command` event, with `event_seq` from `Recorder.last_seq(session_id)`.
+- The SSH server records AUTH-BRUTE once, on the 3rd failed attempt of a connection (`BRUTE_FORCE_FAILURES = 3`), and AUTH-VALID (T1078.003) after a successful login with a pair that `AuthPolicy.is_listed`. The demo login is not tagged.
+- The writer inserts the `detections` row in the same transaction as the `detection` event.
 Satisfies: R5.5, R5.6, R5.7.
 
 ### T5.4 — Tests: event recorder integration tests [kiro]
@@ -244,10 +247,15 @@ Satisfies: R5.1–R5.4, R5.8, R5.10, R5.11, R5.12, R5.14.
 
 ### T5.5 — Tests: ATT&CK tagger unit tests [kiro]
 Write `tests/test_attack.py`:
-- For each of the 15 rules, verify a matching event produces the correct technique ID and rule ID.
-- Verify an unmatched command produces no detection.
-- Verify at least 10 distinct rules are present.
-- Verify detection records contain rule_id, technique_id, timestamp, session_id, and event_seq.
+- For each command rule (all 16 table rows, so both CRED-FILE techniques): a positive case that gets the right rule ID and technique ID, and a negative case that does not.
+- Whole-word false positives (`https` is not `ps`, `sudoku` is not `sudo`).
+- Redirect-target matching for PERSIST-KEYS, PERSIST-CRON, and DEFENSE-LOGS: writing to the path matches, reading or naming it does not, and `> /dev/null` never counts.
+- **[PBT] R5.7** — a list of ordinary commands gets no tags, and for any text that cannot spell a rule word, `tag_command` returns `[]`. For any line, the tags come from the table once each, in table order.
+- Every `technique_id` matches `T\d{4}(\.\d{3})?`. At least 10 distinct rules are present (there are 17).
+- `detection_payload` holds `rule_id`, `technique_id`, `technique_name`, and `event_seq`. The recorder supplies the timestamp and session ID.
+- AUTH-BRUTE fires exactly once, on the 3rd failure, however many more follow (up to the 5-failure limit). AUTH-VALID fires only for a listed pair: not for the demo login and not for a failed login. Both use a `HoneypotServer` with a fake connection.
+- Existing tests with exact event lists (`tests/test_shell.py`, `tests/test_ssh_server.py`) expect the AUTH-VALID detection after a listed login. `tests/test_shell.py` also has two SSH tests that check a command's detection follows it and points at its `seq`.
+- In `tests/test_writer.py` (needs `DATABASE_URL`): a `detection` event produces a `detections` row with the right `event_seq`, `rule_id`, and `technique_id` using only the `honeypot_writer` role, which can insert but not read the table. A detection that cannot be stored also rolls back its event.
 Satisfies: R5.5–R5.7.
 
 ### T5.6 — Recording retention and manual deletion (Must portion) [kiro]
@@ -623,7 +631,7 @@ T7.1 → T7.2 → T7.3 → T7.4, T7.5, T7.6 → T7.7
 - **Recorder interface (T2.9):** Every component from R2 onward emits events through the `Recorder` interface. Tests use `InMemoryRecorder`; production uses the PostgreSQL-backed recorder from T5.2. This keeps R2–R4 tests free of database dependencies.
 - **Configurable timeouts (T1.10, T8.1):** Idle timeout, lifetime limit, and setup timeout are config values, not constants. Tests in T8.2 and T1.7 pass short durations via the config loader instead of injecting a clock or sleeping.
 - **SFTP/SCP refusal:** Disabled via `sftp_factory=None` and `allow_scp=False` in T1.3. T1.4 covers the four TCP/Unix forwarding overrides and verifies the SFTP/SCP refusal in tests.
-- **ATT&CK rules:** T5.3 and T5.5 use 15 rules (matching `design.md`), not 17.
+- **ATT&CK rules:** T5.3 and T5.5 use the 17 rule IDs in `design.md` section 3.10: 15 command rules (CRED-FILE counted once, with two techniques) and AUTH-BRUTE and AUTH-VALID.
 - **Port 0 rule:** Every test that starts a server must bind to port 0 and clean up in `try`/`finally`.
 - **R7 gate:** Do not start any T7.x task until all R1–R6 and R8 Must-priority acceptance criteria pass and ADR-0007 is approved.
 - **Could tasks** (T2.12, T2.13, T4.5, T5.7, T6.9, T8.3) and **Should tasks** are deferred if deadline pressure requires cuts. The demo moment (SSH in, haunt activates, dashboard lights up) requires only the Must tasks.

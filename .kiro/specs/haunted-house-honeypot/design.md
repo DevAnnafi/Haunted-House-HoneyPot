@@ -174,34 +174,54 @@ Each component lists its **responsibility**, **interface** (main classes and fun
 
 ### 3.10 ATT&CK Tagger (`honeypot/attack.py`)
 
-- **Responsibility:** map recorded actions to MITRE ATT&CK techniques with deterministic rules.
+- **Responsibility:** map recorded actions to MITRE ATT&CK techniques with deterministic rules. No machine learning, and no technique is assigned without a rule that matched (R5.7).
 - **Interface:**
-  - `Rule`: `rule_id`, `technique_id`, `technique_name`, `matches(event) -> bool`.
-  - `tag(event) -> list[Detection]`: runs inline after each command (rules are cheap string checks).
-- **Initial rules:**
-
+  - `Rule`: a frozen dataclass with `rule_id`, `technique_id`, `technique_name`, and `matches(command) -> bool`.
+  - `Command.parse(line)`: splits a command line once for all rules. It holds the lowercased line, its `words` (split on whitespace and `; | & < > ( ) `` $`), and its `redirect_targets` (the path after each `>` or `>>`, with or without a space).
+  - `tag_command(line) -> list[Rule]`: every command rule the line matches, in table order, each at most once per line. An empty list means untagged (R5.7).
+  - `detection_payload(rule, event_seq) -> dict`: `{rule_id, technique_id, technique_name, event_seq}`. The recorder adds the timestamp and session ID (R5.6).
+  - `COMMAND_RULES`: the table below, as a tuple. `AUTH_BRUTE` and `AUTH_VALID` are `Rule`s whose `matches` is always false, because the SSH server decides them (see the authentication rules below).
+  - `BRUTE_FORCE_FAILURES = 3`.
+- **Matching rules.** All matching is on the lowercased line.
+  - **Whole words:** a command name matches only as a whole word, so `https` does not match `ps` and `sudoku` does not match `sudo`.
+  - **Path markers:** `/etc/shadow`, `.bash_history`, key file names, and `/etc/os-release` match as a substring of a word, so `~/.ssh/id_rsa` and `/root/.bash_history` match.
+  - **Writes:** PERSIST-KEYS, PERSIST-CRON, and the redirect form of DEFENSE-LOGS match only a redirect target. Reading or naming the path (`cat ~/.ssh/authorized_keys`, `echo authorized_keys > /tmp/n`) does not match. `> /dev/null` and `2> /dev/null` never match, because `/dev/null` contains none of the markers.
+- **Command rules:**
 
 | Rule | Matches | Technique |
 |---|---|---|
-| AUTH-BRUTE | Multiple failed logins in one connection | T1110.001 Brute Force: Password Guessing |
-| AUTH-VALID | Successful login with a listed weak credential | T1078.001 / T1078.003 Valid Accounts: Default / Local Accounts |
-| DISC-SYS | `uname`, `cat /etc/os-release`, `hostname` | T1082 System Information Discovery |
-| DISC-USER | `whoami`, `id` | T1033 System Owner/User Discovery |
-| DISC-ACCT | `cat /etc/passwd`, `getent passwd` | T1087.001 Account Discovery: Local Account |
-| DISC-PROC | `ps` | T1057 Process Discovery |
-| DISC-FILE | `ls`, `find` | T1083 File and Directory Discovery |
-| DISC-NET-CFG | `ifconfig`, `ip a` | T1016 System Network Configuration Discovery |
-| DISC-NET-CONN | `netstat`, `ss` | T1049 System Network Connections Discovery |
-| CRED-DUMP | Reading `/etc/shadow` | T1003.008 OS Credential Dumping: /etc/passwd and /etc/shadow |
-| CRED-FILE | Reading `.bash_history`, SSH/API key files | T1552.003 / T1552.004 Unsecured Credentials: Bash History / Private Keys |
-| TOOL-XFER | `wget`, `curl`, `tftp` | T1105 Ingress Tool Transfer |
-| PERSIST-CRON | `crontab`, writes under `/etc/cron*` | T1053.003 Scheduled Task/Job: Cron |
-| PERSIST-KEYS | Writes to `authorized_keys` | T1098.004 Account Manipulation: SSH Authorized Keys |
-| PRIV-SUDO | `sudo`, `su` | T1548.003 Abuse Elevation Control Mechanism: Sudo and Sudo Caching |
-| DEFENSE-HIST | `history -c`, `unset HISTFILE` | T1070.003 Indicator Removal: Clear Command History |
-| DEFENSE-LOGS | Deleting or truncating files in `/var/log/` | T1070.002 Indicator Removal: Clear Linux or Mac System Logs |
+| DISC-SYS | the words `uname` or `hostname`, or a word containing `/etc/os-release` | T1082 System Information Discovery |
+| DISC-USER | the words `whoami` or `id` | T1033 System Owner/User Discovery |
+| DISC-ACCT | a word containing `/etc/passwd`, or `getent` with `passwd` | T1087.001 Account Discovery: Local Account |
+| DISC-PROC | the word `ps` | T1057 Process Discovery |
+| DISC-FILE | the words `ls` or `find` | T1083 File and Directory Discovery |
+| DISC-NET-CFG | `ifconfig`, or `ip` followed by `a`, `addr`, or `address` | T1016 System Network Configuration Discovery |
+| DISC-NET-CONN | the words `netstat` or `ss` | T1049 System Network Connections Discovery |
+| CRED-DUMP | a word containing `/etc/shadow` | T1003.008 OS Credential Dumping: /etc/passwd and /etc/shadow |
+| CRED-FILE | a word containing `.bash_history` | T1552.003 Unsecured Credentials: Bash History |
+| CRED-FILE | a word containing `id_rsa`, `id_ed25519`, `id_ecdsa`, or `.pem` | T1552.004 Unsecured Credentials: Private Keys |
+| TOOL-XFER | the words `wget`, `curl`, or `tftp` | T1105 Ingress Tool Transfer |
+| PERSIST-CRON | the word `crontab`, or a redirect target containing `/etc/cron` | T1053.003 Scheduled Task/Job: Cron |
+| PERSIST-KEYS | a redirect target containing `authorized_keys` | T1098.004 Account Manipulation: SSH Authorized Keys |
+| PRIV-SUDO | the words `sudo` or `su` | T1548.003 Abuse Elevation Control Mechanism: Sudo and Sudo Caching |
+| DEFENSE-HIST | `history -c`, `unset histfile`, or `histfile=/dev/null` | T1070.003 Indicator Removal: Clear Command History |
+| DEFENSE-LOGS | `rm`, `truncate`, or `shred` with a word containing `/var/log/`, or a redirect target containing `/var/log/` | T1070.002 Indicator Removal: Clear Linux or Mac System Logs |
 
+CRED-FILE is one rule ID with two techniques, so a line that reads both a history file and a key gets two detections with the same `rule_id`. That makes 15 command rule IDs in 16 table rows.
 
+- **Authentication rules.** These tag an `auth_attempt` event, not a command, and are recorded by the SSH server (`honeypot/ssh_server.py`):
+
+| Rule | When | Technique |
+|---|---|---|
+| AUTH-BRUTE | The 3rd failed password attempt on one connection (`BRUTE_FORCE_FAILURES`). It fires when the failure count equals 3, not when it is at least 3, so it is recorded **once** per connection, even though the connection allows 5 failures. Its `event_seq` is that 3rd failed `auth_attempt`. | T1110.001 Brute Force: Password Guessing |
+| AUTH-VALID | A successful login with a pair listed in `config/credentials.toml` (`AuthPolicy.is_listed`). The demo login is the owner's, so it is **not** tagged. Its `event_seq` is the successful `auth_attempt`. | T1078.003 Valid Accounts: Local Accounts |
+
+  AUTH-VALID uses T1078.003 only. An earlier draft also listed T1078.001 (Default Accounts), but a weak pair from the list is a local account, so one technique is used.
+- **Wiring:**
+  - **Shell:** `_SessionRecording.command(line)` records the `command` event, reads its sequence number with `Recorder.last_seq(session_id)`, then records one `detection` event per rule in `tag_command(line)`. Each detection comes straight after the command it tags, and its `event_seq` is that command's `seq`. Haunt processing (`update`, `maybe_event`) and the `output` event come after. An oversize line is rejected with a `limit_rejected` event and is never tagged.
+  - **SSH server:** the detection is recorded right after the `auth_attempt` it tags. It sits in the pre-authentication buffer with the attempt and is flushed with it.
+  - **Recorder:** `Recorder.last_seq(session_id) -> int | None` returns the sequence number of the session's most recent event, or `None` if there is none.
+  - **Writer:** when the event type is `detection`, `honeypot/writer.py` also inserts a `detections` row (`session_id`, `event_seq`, `rule_id`, `technique_id`, and `detected_at` = the event's `occurred_at`) in the **same transaction** as the `events` insert. If either insert fails, both roll back and the session is marked failed (R5.11). `honeypot_writer` needs only `INSERT` on `detections`.
 - **Requirements:** R5.5–R5.7.
 
 ### 3.11 Event Recorder (`honeypot/recorder.py`)

@@ -31,6 +31,7 @@ from typing import Any
 import pytest
 from psycopg import AsyncConnection, Connection, sql
 from psycopg.conninfo import make_conninfo
+from psycopg.errors import InsufficientPrivilege
 from psycopg_pool import PoolTimeout
 
 from honeypot.recorder import Recorder
@@ -395,6 +396,174 @@ async def test_r5_11_failing_insert_marks_session_failed_and_writer_keeps_runnin
         {"session_id": str(first), "seq": 0},
         {"session_id": str(second), "seq": 0},
     ]
+
+
+# ---------------------------------------------------------------------------
+# Detections (R5.5, R5.6)
+# ---------------------------------------------------------------------------
+
+
+def _detection_payload(
+    rule_id: str, technique_id: str, event_seq: int, name: str = "Technique name"
+) -> dict[str, Any]:
+    return {
+        "rule_id": rule_id,
+        "technique_id": technique_id,
+        "technique_name": name,
+        "event_seq": event_seq,
+    }
+
+
+@requires_database
+async def test_r5_6_a_detection_event_writes_a_detections_row(harness: Harness) -> None:
+    recorder = harness.recorder
+    session_id = _start(recorder)
+    assert recorder.record(session_id, EventType.CONNECT, {})  # seq 0
+    recorder.authenticated(session_id, "root")
+    assert recorder.record(session_id, EventType.COMMAND, {"line": "cat /etc/shadow"})  # seq 1
+    triggering = recorder.last_seq(session_id)
+    assert triggering == 1
+    assert recorder.record(
+        session_id,
+        EventType.DETECTION,
+        _detection_payload("CRED-DUMP", "T1003.008", triggering),
+    )  # seq 2
+    await harness.drain()
+
+    detections = await harness.fetch(
+        "SELECT event_seq, rule_id, technique_id, detected_at FROM detections"
+        " WHERE session_id = %s",
+        (session_id,),
+    )
+    assert [(d[0], d[1], d[2]) for d in detections] == [(1, "CRED-DUMP", "T1003.008")]
+
+    # The detection event itself is stored too, and detected_at is its timestamp (R5.6).
+    events = await harness.fetch(
+        "SELECT seq, event_type, payload, occurred_at FROM events"
+        " WHERE session_id = %s AND event_type = 'detection'",
+        (session_id,),
+    )
+    assert [(e[0], e[1], e[2]) for e in events] == [
+        (2, "detection", _detection_payload("CRED-DUMP", "T1003.008", 1))
+    ]
+    assert detections[0][3] == events[0][3]
+    assert detections[0][3].utcoffset() == timedelta(0)
+
+    # event_seq points at the command, not at the detection event.
+    triggered_by = await harness.fetch(
+        "SELECT event_type, payload FROM events WHERE session_id = %s AND seq = %s",
+        (session_id, detections[0][0]),
+    )
+    assert triggered_by == [("command", {"line": "cat /etc/shadow"})]
+
+
+@requires_database
+async def test_r5_6_one_command_can_have_several_detections_and_other_events_have_none(
+    harness: Harness,
+) -> None:
+    recorder = harness.recorder
+    session_id = _start(recorder)
+    recorder.authenticated(session_id, "root")
+    assert recorder.record(session_id, EventType.COMMAND, {"line": "sudo cat /etc/shadow"})  # 0
+    assert recorder.record(
+        session_id, EventType.DETECTION, _detection_payload("CRED-DUMP", "T1003.008", 0)
+    )
+    assert recorder.record(
+        session_id, EventType.DETECTION, _detection_payload("PRIV-SUDO", "T1548.003", 0)
+    )
+    assert recorder.record(session_id, EventType.OUTPUT, {"stdout": "", "stderr": ""})
+    await harness.drain()
+
+    rows = await harness.fetch(
+        "SELECT event_seq, rule_id, technique_id FROM detections"
+        " WHERE session_id = %s ORDER BY detection_id",
+        (session_id,),
+    )
+    assert rows == [(0, "CRED-DUMP", "T1003.008"), (0, "PRIV-SUDO", "T1548.003")]
+    event_types = await harness.fetch(
+        "SELECT event_type FROM events WHERE session_id = %s ORDER BY seq", (session_id,)
+    )
+    assert event_types == [("command",), ("detection",), ("detection",), ("output",)]
+
+
+@requires_database
+async def test_r5_6_detections_stay_with_their_own_session(harness: Harness) -> None:
+    recorder = harness.recorder
+    first, second = _start(recorder), _start(recorder)
+    for session_id in (first, second):
+        recorder.authenticated(session_id, "root")
+        assert recorder.record(session_id, EventType.COMMAND, {"line": "whoami"})
+    assert recorder.record(first, EventType.DETECTION, _detection_payload("DISC-USER", "T1033", 0))
+    await harness.drain()
+
+    counts = await harness.fetch(
+        "SELECT session_id, count(*) FROM detections WHERE session_id = ANY(%s) GROUP BY 1",
+        ([first, second],),
+    )
+    assert counts == [(first, 1)]
+
+
+@requires_database
+async def test_r5_6_honeypot_writer_is_enough_to_write_detections(harness: Harness) -> None:
+    # The harness pool connects as honeypot_writer, so the rows above were written with that
+    # role alone. Check the role is what we think, and that it can insert but not read.
+    async with await AsyncConnection.connect(harness.database.writer, autocommit=True) as conn:
+        cursor = await conn.execute("SELECT current_user")
+        assert await cursor.fetchone() == ("honeypot_writer",)
+        privileges = await conn.execute(
+            "SELECT has_table_privilege('detections', 'INSERT'),"
+            " has_table_privilege('detections', 'SELECT'),"
+            " has_table_privilege('detections', 'UPDATE'),"
+            " has_table_privilege('detections', 'DELETE')"
+        )
+        assert await privileges.fetchone() == (True, False, False, False)
+        with pytest.raises(InsufficientPrivilege):
+            await conn.execute("SELECT count(*) FROM detections")
+
+    recorder = harness.recorder
+    session_id = _start(recorder)
+    recorder.authenticated(session_id, "root")
+    assert recorder.record(session_id, EventType.COMMAND, {"line": "id"})
+    assert recorder.record(
+        session_id, EventType.DETECTION, _detection_payload("DISC-USER", "T1033", 0)
+    )
+    await harness.drain()
+    assert await harness.fetch(
+        "SELECT rule_id FROM detections WHERE session_id = %s", (session_id,)
+    ) == [("DISC-USER",)]
+
+
+@requires_database
+async def test_r5_6_a_detection_that_cannot_be_stored_leaves_no_event_either(
+    harness: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    recorder = harness.recorder
+    session_id = _start(recorder)
+    recorder.authenticated(session_id, "root")
+    assert recorder.record(session_id, EventType.COMMAND, {"line": "id"})  # seq 0
+    # No technique_id: the event insert runs first, then the detection insert cannot be built.
+    # Both are in one transaction, so the event must be rolled back with it.
+    with caplog.at_level(logging.ERROR, logger="honeypot.writer"):
+        assert recorder.record(
+            session_id, EventType.DETECTION, {"rule_id": "DISC-USER", "event_seq": 0}
+        )  # seq 1
+        await harness.drain()
+
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
+        f"RECORDER WRITE FAILED session_id={session_id}"
+    ]
+    events = await harness.fetch(
+        "SELECT seq, event_type FROM events WHERE session_id = %s ORDER BY seq", (session_id,)
+    )
+    assert events == [(0, "command")]
+    assert await harness.fetch(
+        "SELECT count(*) FROM detections WHERE session_id = %s", (session_id,)
+    ) == [(0,)]
+    # R5.11: the session is marked failed, so it refuses further events.
+    assert recorder.record(session_id, EventType.COMMAND, {"line": "after"}) is False
+
+    notes = await harness.notifications(1)
+    assert [json.loads(n.payload) for n in notes] == [{"session_id": str(session_id), "seq": 0}]
 
 
 # ---------------------------------------------------------------------------
