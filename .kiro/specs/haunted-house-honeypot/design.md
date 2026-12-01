@@ -254,7 +254,8 @@ CRED-FILE is one rule ID with two techniques, so a line that reads both a histor
 | Method | Path | Role | Purpose |
 |---|---|---|---|
 | POST | `/api/login` | public | Start a session (sets cookie) |
-| POST | `/api/logout` | any | End the session |
+| POST | `/api/logout` | any | End the session; requires the CSRF token |
+| GET | `/api/me` | any | Current user and CSRF token (recovers it after a page reload) |
 | GET | `/api/sessions` | admin, judge | List sessions (active and completed), paginated |
 | GET | `/api/sessions/{id}` | admin, judge | Session metadata |
 | GET | `/api/sessions/{id}/events` | admin, judge | Events, paginated by sequence, 100 per page (R6.14) |
@@ -262,8 +263,10 @@ CRED-FILE is one rule ID with two techniques, so a line that reads both a histor
 | GET | `/api/stream` | admin, judge | SSE stream of new events |
 | DELETE | `/api/sessions/{id}` | admin | Delete a recording (R5.9); requires CSRF token |
 
-- **Live updates:** one dedicated connection runs `LISTEN honeypot_events`; each notification fetches the row by ID and fans it out to connected SSE clients. SSE event IDs are sequence numbers, so `Last-Event-ID` reconnection resends missed events (R6.13).
+- **Live updates:** one dedicated connection runs `LISTEN honeypot_events`; each notification fetches the row by ID and fans it out to connected SSE clients. SSE event IDs are sequence numbers (R6.13). `seq` counts per session, so resume is exact on `GET /api/stream?session_id=<uuid>`: the server replays `seq > Last-Event-ID` from the database, then continues live with no gap or repeat. The all-sessions stream sends the same ids but ignores `Last-Event-ID`; the client reloads `/api/sessions` after a reconnect. If the LISTEN connection drops, the server ends every stream so clients reconnect and resume. At most 5 streams per user.
 - **Database roles:** requests run as `dashboard_judge` or `dashboard_admin` depending on the user's role, so the database enforces permissions as a second layer (ADR-0004).
+- **Pagination:** session and detection lists use keyset cursors (new rows arrive at the top while a defender pages, which would shift OFFSET pages). Events use `after_seq`.
+- **Delete:** completed sessions only. An active session is refused with 409, because the honeypot's next insert would fail on the foreign key and end the attacker's session.
 - **Stale sessions:** a session with `ended_at = NULL` whose `started_at` is older than the R8.5 lifetime limit (1,800 s) is shown as ended with an unknown reason. Its close-out was lost (a full recorder queue at session end, or a honeypot crash or kill), and the lifetime watchdog guarantees it can no longer be running. This keeps `honeypot_writer` unable to read `ended_at` (ADR-0004).
 - **Requirements:** R5.9, R5.13, R5.14, R6.1–R6.16.
 - **Database roles:** requests run as `dashboard_judge` or `dashboard_admin` depending on the user's role, so the database enforces permissions as a second layer (ADR-0004).

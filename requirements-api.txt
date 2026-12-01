@@ -5,3 +5,4 @@ uvicorn==0.54.0
 pydantic==2.14.3
 psycopg[binary]==3.3.8
 psycopg_pool==3.3.3
+argon2-cffi==25.1.0

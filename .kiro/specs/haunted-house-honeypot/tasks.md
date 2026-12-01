@@ -259,7 +259,8 @@ Write `tests/test_attack.py`:
 Satisfies: R5.5–R5.7.
 
 ### T5.6 — Recording retention and manual deletion (Must portion) [kiro]
-Implement the `DELETE /api/sessions/{id}` endpoint (admin role only) in `api/`. Reject judge and unauthenticated requests with 403. Use the `dashboard_admin` database role, which cascades to events and detections. Require the CSRF token.
+**Status:** Done 2026-11-30 (`api/routes.py`, `tests/test_api.py`). Logged-out requests get 401, judges get 403, and a missing or wrong CSRF token gets 403. A session that has not ended (no `ended_at` and started within the lifetime) is refused with 409, because deleting its row would make the honeypot's next insert fail on the foreign key and end the attacker's session as a recording failure (R5.9 says completed recordings).
+Implement the `DELETE /api/sessions/{id}` endpoint (admin role only) in `api/`. Reject unauthenticated (logged-out) requests with 401 and judge requests with 403. Use the `dashboard_admin` database role, which cascades to events and detections. Require the CSRF token.
 Satisfies: R5.9 (Must portion), R6.11, R6.16.
 
 ### T5.7 — Automatic 30-day recording expiry (Could) [kiro]
@@ -275,14 +276,17 @@ Satisfies: R2.1, R3.1, R5.5, R5.6.
 ## R6 — Live Dashboard and Session Replay (Must)
 
 ### T6.1 — Dashboard API: shared Pydantic models [kiro]
+**Status:** Not done in `shared/`. design.md 3.11 keeps `shared/` as plain dataclasses, so the API's request and response models live in `api/models.py` instead. Decide whether `shared/models.py` is still wanted.
 Define event, session, detection, and SSE payload schemas in `shared/models.py` as Pydantic models. Import them in both `honeypot/` and `api/`.
 Satisfies: R5.1, R6.2, R6.4 (data layer).
 
 ### T6.2 — Dashboard API: auth, login/logout, CSRF [kiro]
+**Status:** Done 2026-11-30 (`api/auth.py`, `api/security.py`, `api/routes.py`). Argon2id; in-memory login sessions (a restart logs everyone out); per-IP and per-username failure limits with 429 and `Retry-After`; the CSRF token is returned by login and sent back in `X-CSRF-Token`. The client address for the limits is the socket peer, or the `X-Forwarded-For` client when the peer is in `DASHBOARD_TRUSTED_PROXIES` (empty by default). Added `GET /api/me` so a page reload can recover the CSRF token. Login reads `dashboard_users` through the `dashboard_admin` pool, the only role allowed to.
 Implement `POST /api/login`, `POST /api/logout` in `api/`. Set `HttpOnly`, `Secure`, `SameSite=Strict` session cookies. Issue a CSRF token for state-changing requests. Rate-limit login attempts. Hash dashboard user passwords with Argon2/bcrypt.
 Satisfies: R6.1, R6.11.
 
 ### T6.3 — Dashboard API: session and event endpoints [kiro]
+**Status:** Done 2026-11-30 (`api/routes.py`). Lists use keyset cursors, not OFFSET. Sessions also carry `command_count` and `current_haunt_level`, computed from events so they are live for active sessions (R6.2); `final_haunt_level` is still the close-out value. Not done: the R6.14 bounded preview for oversized event text.
 Implement:
 - `GET /api/sessions` — paginated list (admin, judge).
 - `GET /api/sessions/{id}` — metadata (admin, judge).
@@ -292,10 +296,12 @@ Enforce role checks server-side.
 Satisfies: R5.9, R5.13, R6.2, R6.4, R6.6, R6.11, R6.14, R6.15, R6.16.
 
 ### T6.4 — Dashboard API: SSE live-update stream [kiro]
+**Status:** Done 2026-11-30 (`api/stream.py`). `seq` counts per session, so `Last-Event-ID` resume works on `GET /api/stream?session_id=<uuid>`. The all-sessions stream sends the same ids but ignores `Last-Event-ID`; clients reload `/api/sessions` after a reconnect. Per-user cap of 5 streams (ADR-0005).
 Implement `GET /api/stream` in `api/`. One dedicated connection runs `LISTEN honeypot_events`; each notification fetches the row and fans it out to connected SSE clients. SSE event IDs are sequence numbers for `Last-Event-ID` reconnection recovery. Auth-guard the endpoint.
 Satisfies: R6.3, R6.12, R6.13.
 
 ### T6.5 — Frontend: Next.js project setup, login page, and static serving [kiro]
+**Status:** Partial. `api/__main__.py` exists with the Windows selector-loop guard and `python -m api serve`. The Next.js project, login page and static serving from `dashboard/out/` are not started.
 Scaffold `dashboard/` with Next.js + TypeScript + Tailwind CSS as a static export. Implement the login page. Configure all attacker-supplied and LLM-generated text to render as plain text (never `dangerouslySetInnerHTML`). Configure the FastAPI app to serve the Next.js static export from `dashboard/out/` so a single `api/__main__.py` entry point starts both the API and the frontend. Implement `api/__main__.py` with the Windows selector event loop policy applied before startup.
 Satisfies: R6.1, R6.9, tech.md platform notes.
 
@@ -316,6 +322,7 @@ Add pause, resume, restart, and 1×/2×/4× speed controls to the replay page.
 Satisfies: R6.8.
 
 ### T6.10 — Tests: dashboard API tests [kiro]
+**Status:** Done 2026-11-30 for every bullet except 'change configuration' (the API has no configuration endpoints). `tests/test_api.py` needs `DATABASE_URL`; `tests/test_api_units.py` does not.
 Write `tests/test_api.py` using FastAPI's `TestClient` / `AsyncClient` against a test database:
 - Verify unauthenticated requests to all protected endpoints return 401/403.
 - Verify judge can list sessions and view events but cannot delete recordings or change configuration.
@@ -337,6 +344,7 @@ Add a `README` section documenting: judge dashboard URL and login instructions; 
 Satisfies: R6.16 (documentation requirement).
 
 ### T6.13 — CLI: dashboard user management [kiro]
+**Status:** Done 2026-11-30 (`api/cli.py`): `python -m api create-user --username U --role admin|judge`. There is deliberately no `--password` option; it prompts twice with no echo. `schema_owner` is NOLOGIN, so the command connects with a superuser URL from `DASHBOARD_BOOTSTRAP_DATABASE_URL` and uses `SET LOCAL ROLE schema_owner`, as the migration does. It refuses to overwrite an existing user.
 Implement a CLI command (e.g., `python -m api create-user`) that creates admin and judge dashboard users with Argon2/bcrypt-hashed passwords and stores them in the `dashboard_users` table. Accepts `--username`, `--role`, and `--password` (prompted securely if omitted). Requires the `schema_owner` database role (`dashboard_admin` has SELECT-only access to `dashboard_users` and cannot insert).
 Satisfies: R6.1, R6.11.
 
