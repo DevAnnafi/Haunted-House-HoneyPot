@@ -1197,7 +1197,10 @@ async def test_database_errors_become_503_without_details(
     async def boom() -> None:
         raise psycopg.OperationalError("connection to host=10.0.0.5 user=dashboard_admin failed")
 
+    # Routes added after startup land behind the /api catch-all and the static mount, so put
+    # the probe first. Everything else about the request path is unchanged.
     server.app.add_api_route("/api/_boom", boom)
+    server.app.router.routes.insert(0, server.app.router.routes.pop())
     response = await client.get("/api/_boom")
     assert response.status_code == 503
     assert response.json() == {"detail": "database unavailable"}
@@ -1280,3 +1283,55 @@ def test_t6_13_dashboard_roles_cannot_create_users_themselves(database: ScratchD
         conn.execute(
             "INSERT INTO dashboard_users (username, password_hash, role) VALUES ('x', 'y', 'admin')"
         )
+
+
+# --- R6.14: bounded previews --------------------------------------------------------------
+
+
+async def test_r6_14_long_output_is_a_preview_until_the_full_event_is_requested(
+    client: httpx.AsyncClient, database: ScratchDatabase
+) -> None:
+    sid = await add_session(database, ended=True)
+    long_text = "A" * 2500 + "<script>alert(1)</script>"
+    await add_events(
+        database,
+        sid,
+        [command(0, "cat big"), (1, "output", {"stdout": long_text, "exit_status": 0})],
+        notify=False,
+    )
+    who = await login(client, JUDGE)
+    page = (await client.get(f"/api/sessions/{sid}/events", headers=who.headers)).json()
+    first, second = page["items"]
+    assert first["truncated_fields"] == []
+    assert second["payload"] == {"stdout": "A" * 2000, "exit_status": 0}
+    assert second["truncated_fields"] == ["stdout"]
+    full = await client.get(f"/api/sessions/{sid}/events/1", headers=who.headers)
+    assert full.status_code == 200
+    assert full.json()["payload"] == {"stdout": long_text, "exit_status": 0}
+    assert full.json()["truncated_fields"] == []
+
+
+async def test_r6_14_full_event_needs_a_login_and_reports_missing_events(
+    client: httpx.AsyncClient, database: ScratchDatabase
+) -> None:
+    sid = await add_session(database, ended=True)
+    assert (await client.get(f"/api/sessions/{sid}/events/0")).status_code == 401
+    who = await login(client, JUDGE)
+    assert (
+        await client.get(f"/api/sessions/{sid}/events/0", headers=who.headers)
+    ).status_code == 404
+    for bad in ("-1", "2147483648", "x"):
+        r = await client.get(f"/api/sessions/{sid}/events/{bad}", headers=who.headers)
+        assert r.status_code == 422
+
+
+async def test_r6_14_stream_sends_the_same_preview(
+    client: httpx.AsyncClient, database: ScratchDatabase
+) -> None:
+    sid = await add_session(database)
+    who = await login(client, JUDGE)
+    async with open_stream(client, who) as stream:
+        await add_events(database, sid, [(0, "output", {"stdout": "B" * 3000, "exit_status": 0})])
+        event = await stream.next_event(timeout=2.0)
+    assert event["payload"] == {"stdout": "B" * 2000, "exit_status": 0}
+    assert event["truncated_fields"] == ["stdout"]

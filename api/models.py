@@ -57,7 +57,10 @@ class EventOut(BaseModel):
     seq: int
     occurred_at: datetime
     event_type: str
+    # In lists, long strings are cut to a preview (R6.14) and named in ``truncated_fields``.
+    # ``GET /sessions/{id}/events/{seq}`` returns the full text with an empty list.
     payload: dict[str, Any]
+    truncated_fields: list[str] = Field(default_factory=list)
 
 
 class EventPage(BaseModel):

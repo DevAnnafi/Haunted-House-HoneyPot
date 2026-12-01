@@ -19,6 +19,7 @@ from api.pagination import (
     encode_detection_cursor,
     encode_session_cursor,
 )
+from api.preview import bound_payload
 from api.security import PasswordVerifier, hash_password, verify_password
 from api.stream import StreamEvent, parse_last_event_id, parse_notification
 
@@ -406,3 +407,46 @@ def test_untrusted_peer_always_wins_over_any_header(header: str, peer) -> None:
 @given(st.text(max_size=120))
 def test_resolve_client_ip_never_raises(header: str) -> None:
     resolve_client_ip("10.0.0.5", header, PROXIES)
+
+
+# --- bounded previews (R6.14) -----------------------------------------------------------
+
+
+@given(
+    st.dictionaries(
+        st.text(max_size=8), st.one_of(st.text(max_size=5000), st.integers()), max_size=6
+    ),
+    st.integers(min_value=1, max_value=3000),
+)
+def test_r6_14_bound_payload_cuts_only_long_strings(payload: dict[str, object], limit: int) -> None:
+    before = dict(payload)
+    bounded, cut = bound_payload(payload, limit)
+    assert payload == before  # the input is not modified
+    assert list(bounded) == list(payload)
+    assert cut == sorted(k for k, v in payload.items() if isinstance(v, str) and len(v) > limit)
+    for key, value in payload.items():
+        if key in cut:
+            assert bounded[key] == value[:limit]  # type: ignore[index]
+        else:
+            assert bounded[key] == value
+
+
+def test_r6_14_default_preview_is_2000_characters() -> None:
+    bounded, cut = bound_payload({"stdout": "x" * 2001, "stderr": "y" * 2000, "exit_status": 0})
+    assert bounded["stdout"] == "x" * 2000
+    assert bounded["stderr"] == "y" * 2000
+    assert cut == ["stdout"]
+
+
+def test_r6_14_stream_message_carries_a_preview_and_names_the_cut_fields() -> None:
+    event = StreamEvent(
+        session_id=uuid4(),
+        seq=3,
+        occurred_at=datetime(2026, 1, 1, tzinfo=UTC),
+        event_type="output",
+        payload={"stdout": "a" * 5000, "exit_status": 0},
+    )
+    message = json.loads(event.to_sse().split("data: ", 1)[1])
+    assert message["payload"] == {"stdout": "a" * 2000, "exit_status": 0}
+    assert message["truncated_fields"] == ["stdout"]
+    assert event.payload["stdout"] == "a" * 5000  # the event itself is untouched

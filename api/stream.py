@@ -32,6 +32,7 @@ from psycopg_pool import AsyncConnectionPool
 from starlette.background import BackgroundTask
 
 from api.auth import AuthSession, CurrentSession, SessionStore
+from api.preview import bound_payload
 
 log = logging.getLogger(__name__)
 
@@ -53,14 +54,18 @@ class StreamEvent:
 
     def to_sse(self) -> str:
         """One SSE message. ``json.dumps`` escapes newlines and every non-ASCII character,
-        so attacker text cannot add a field or end the message early."""
+        so attacker text cannot add a field or end the message early. Long strings are cut
+        to a preview and named in ``truncated_fields`` (R6.14); the client asks for the full
+        event through ``GET /api/sessions/{id}/events/{seq}``."""
+        payload, truncated = bound_payload(self.payload)
         data = json.dumps(
             {
                 "session_id": str(self.session_id),
                 "seq": self.seq,
                 "occurred_at": self.occurred_at.isoformat(),
                 "event_type": self.event_type,
-                "payload": self.payload,
+                "payload": payload,
+                "truncated_fields": truncated,
             },
             separators=(",", ":"),
         )

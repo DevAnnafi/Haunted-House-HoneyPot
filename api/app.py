@@ -3,9 +3,11 @@
 import logging
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from psycopg import OperationalError
 from psycopg_pool import PoolTimeout
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -49,8 +51,15 @@ class SecurityHeadersMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
-    """Build the app. ``settings`` defaults to the environment (``load_settings``)."""
+# The Next.js static export (ADR-0005, T6.5). Built with `npm run build` in dashboard/.
+DEFAULT_STATIC_DIR = Path(__file__).resolve().parent.parent / "dashboard" / "out"
+
+
+def create_app(settings: Settings | None = None, static_dir: Path | None = None) -> FastAPI:
+    """Build the app. ``settings`` defaults to the environment (``load_settings``).
+    ``static_dir`` is the dashboard export to serve at ``/``; it defaults to
+    ``dashboard/out`` and is skipped when that directory does not exist."""
+    static_root = DEFAULT_STATIC_DIR if static_dir is None else static_dir
     cfg = settings if settings is not None else load_settings()
 
     @asynccontextmanager
@@ -101,6 +110,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(SecurityHeadersMiddleware)
     app.include_router(routes.router)
     app.include_router(stream.router)
+
+    # Unknown /api paths get a JSON 404 instead of the static site's HTML page. Registered
+    # after the real routes, so they always win.
+    @app.api_route(
+        "/api/{rest:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+        include_in_schema=False,
+    )
+    async def api_not_found(rest: str) -> JSONResponse:
+        return JSONResponse({"detail": "not found"}, status_code=404)
+
+    # Mounted last so every /api route above wins. The export is plain files; no Node.js runs.
+    if static_root.is_dir():
+        app.mount("/", StaticFiles(directory=static_root, html=True, follow_symlink=False))
+    else:
+        log.warning("dashboard export not found at %s; serving the API only", static_root)
 
     @app.exception_handler(OperationalError)
     @app.exception_handler(PoolTimeout)

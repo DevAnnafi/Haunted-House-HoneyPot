@@ -4,7 +4,7 @@ import logging
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from api.auth import (
     COOKIE_NAME,
@@ -34,6 +34,7 @@ from api.pagination import (
     encode_detection_cursor,
     encode_session_cursor,
 )
+from api.preview import bound_payload
 
 log = logging.getLogger(__name__)
 
@@ -214,7 +215,8 @@ async def list_events(
     session: CurrentSession,
     after_seq: Annotated[int, Query(ge=-1, le=2**31 - 1)] = -1,
 ) -> EventPage:
-    """Events with ``seq > after_seq`` in sequence order, at most 100 (R6.14, R5.13)."""
+    """Events with ``seq > after_seq`` in sequence order, at most 100, with long text cut to a
+    preview (R6.14, R5.13). ``GET .../events/{seq}`` returns one event in full."""
     pool = _pools(request).for_role(session.role)
     async with pool.connection() as conn:
         cur = await conn.execute(
@@ -231,7 +233,34 @@ async def list_events(
 
     page = rows[:EVENTS_PAGE_SIZE]
     next_after = page[-1]["seq"] if len(rows) > EVENTS_PAGE_SIZE else None
-    return EventPage(items=[EventOut(**r) for r in page], next_after_seq=next_after)
+    items = []
+    for r in page:
+        payload, cut = bound_payload(r["payload"])
+        items.append(EventOut(**{**r, "payload": payload, "truncated_fields": cut}))
+    return EventPage(items=items, next_after_seq=next_after)
+
+
+@router.get("/sessions/{session_id}/events/{seq}", response_model=EventOut)
+async def get_event(
+    session_id: UUID,
+    seq: Annotated[int, Path(ge=0, le=2**31 - 1)],
+    request: Request,
+    session: CurrentSession,
+) -> EventOut:
+    """One event with its full text: the explicit request that R6.14 requires before more
+    than the preview is sent. The size is bounded by the honeypot's per-session recording
+    cap."""
+    pool = _pools(request).for_role(session.role)
+    async with pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT seq, occurred_at, event_type, payload FROM events"
+            " WHERE session_id = %s AND seq = %s",
+            (session_id, seq),
+        )
+        row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="event not found")
+    return EventOut(**row)
 
 
 @router.delete("/sessions/{session_id}", status_code=204)
