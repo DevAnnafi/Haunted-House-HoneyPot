@@ -27,6 +27,7 @@ export function applyEvent(sessions: SessionMap, message: StreamMessage): Sessio
     case "disconnect":
       next.status = "ended";
       next.ended_at = message.occurred_at;
+      if (typeof message.payload.reason === "string") next.end_reason = message.payload.reason;
       break;
     default:
       return sessions;

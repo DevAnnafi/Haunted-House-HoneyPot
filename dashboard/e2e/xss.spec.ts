@@ -68,6 +68,7 @@ function hostileState() {
         event(2, "output", { stdout: `${SVG}\n${ANCHOR}\n${MARKDOWN}`, stderr: IMG, exit_status: 0 }),
         event(3, "command", { line: MARKDOWN }),
         event(4, "auth_attempt", { username: USERNAME, result: "failure", method: ANCHOR }),
+        event(5, "haunt_event", { template_id: IMG }),
       ],
     },
     detections: [
@@ -97,6 +98,8 @@ test("a hostile recorded command is shown as literal text in the replay (R6.9)",
     `login failure · user "${USERNAME}" · ${ANCHOR}`,
   );
   await expect(page.getByText(`${USERNAME}`, { exact: false }).first()).toBeVisible();
+  // An unrecognised template ID is shown as literal text too.
+  await expect(page.getByTestId("haunt-id")).toHaveText(IMG);
 
   await expectNoInjection(page, dialogs);
 });

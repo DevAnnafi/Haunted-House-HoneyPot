@@ -3,6 +3,8 @@
 import { expect, test } from "@playwright/test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { formatDuration } from "../lib/format";
+import { HAUNT_TEMPLATE_IDS, hauntTemplate } from "../lib/haunt";
 import { applyEvent } from "../lib/sessions";
 import { sanitizeForTerminal } from "../lib/sanitize";
 import { buildTimeline, mergeEvents } from "../lib/timeline";
@@ -93,6 +95,36 @@ test.describe("timeline", () => {
     const preview = { ...ev(1, "output", { stdout: "full" }), truncated_fields: ["stdout"] };
     expect(mergeEvents(new Map([[1, full]]), [preview]).get(1)).toBe(full);
   });
+});
+
+test.describe("formatDuration", () => {
+  const t = (s: string) => `2026-12-01T${s}.000Z`;
+  test("formats seconds, minutes and hours", () => {
+    expect(formatDuration(t("14:00:00"), t("14:00:09"))).toBe("9s");
+    expect(formatDuration(t("14:00:00"), t("14:04:12"))).toBe("4m 12s");
+    expect(formatDuration(t("14:00:00"), t("15:02:03"))).toBe("1h 02m 03s");
+  });
+  test("an open session runs until now", () => {
+    expect(formatDuration(t("14:00:00"), null, Date.parse(t("14:00:30")))).toBe("30s");
+  });
+  test("missing, invalid or reversed times give a dash", () => {
+    expect(formatDuration(null, null)).toBe("-");
+    expect(formatDuration("nonsense", null)).toBe("-");
+    expect(formatDuration(t("14:00:10"), t("14:00:00"))).toBe("-");
+  });
+});
+
+test("every v1 haunt template has a name and a description", () => {
+  expect(HAUNT_TEMPLATE_IDS).toEqual([
+    "L1-01", "L1-02", "L1-03", "L2-01", "L2-02", "L2-05", "L3-01", "L3-03", "L3-05",
+  ]);
+  for (const id of HAUNT_TEMPLATE_IDS) {
+    const info = hauntTemplate(id);
+    expect(info?.name, id).toBeTruthy();
+    expect(info?.description.length ?? 0, id).toBeGreaterThan(20);
+  }
+  expect(hauntTemplate("__proto__")).toBeNull();
+  expect(hauntTemplate("constructor")).toBeNull();
 });
 
 test.describe("applyEvent", () => {

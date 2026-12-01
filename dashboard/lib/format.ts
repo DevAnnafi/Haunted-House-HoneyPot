@@ -29,6 +29,28 @@ export function shortId(id: string): string {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/**
+ * Elapsed time as "9s", "4m 12s" or "1h 02m 03s". A null end means "until now".
+ * Returns "-" when the start is missing or invalid, or the end is before the start.
+ */
+export function formatDuration(
+  startIso: string | null | undefined,
+  endIso: string | null | undefined,
+  nowMs: number = Date.now(),
+): string {
+  const start = startIso ? Date.parse(startIso) : Number.NaN;
+  const end = endIso ? Date.parse(endIso) : nowMs;
+  if (Number.isNaN(start) || Number.isNaN(end) || end < start) return "-";
+  const total = Math.floor((end - start) / 1000);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const two = (n: number) => String(n).padStart(2, "0");
+  if (h > 0) return `${h}h ${two(m)}m ${two(s)}s`;
+  if (m > 0) return `${m}m ${two(s)}s`;
+  return `${s}s`;
+}
+
 /** True for a canonical UUID; used before an id from the URL goes into an API path. */
 export function isUuid(value: string | null | undefined): value is string {
   return typeof value === "string" && UUID.test(value);

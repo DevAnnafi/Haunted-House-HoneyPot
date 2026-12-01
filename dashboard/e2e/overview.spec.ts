@@ -31,6 +31,7 @@ function twoSessions() {
       username: "admin",
       status: "ended",
       ended_at: "2026-12-01T13:30:00.000Z",
+      end_reason: "idle",
       command_count: 12,
       current_haunt_level: 0,
       detection_count: 0,
@@ -62,6 +63,15 @@ test("the overview lists sessions with IP, user, commands, haunt level and detec
   const b = page.locator(ROW_B);
   await expect(b.getByTestId("haunt-meter")).toHaveAttribute("data-level", "0");
   await expect(b).toHaveAttribute("data-status", "ended");
+
+  // Ended: the end reason and the fixed duration between start and end.
+  await expect(b.getByTestId("ended")).toHaveText("idle");
+  await expect(b.getByTestId("duration")).toHaveText("30m 00s");
+  // Active: "active" and a running duration (it depends on the clock, so check the shape).
+  await expect(a.getByTestId("ended")).toHaveText("active");
+  await expect(a.getByTestId("duration")).toHaveText(/^(\d+h \d{2}m \d{2}s|\d+m \d{2}s|\d+s)$/);
+  await expect(page.getByRole("columnheader", { name: "Duration" })).toBeVisible();
+  await expect(page.getByRole("columnheader", { name: "Ended" })).toBeVisible();
   await expect(page.getByTestId("session-summary")).toHaveText("1 active · 2 shown");
 });
 

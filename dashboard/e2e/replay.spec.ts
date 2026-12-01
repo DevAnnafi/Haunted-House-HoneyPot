@@ -35,7 +35,7 @@ function recordedSession() {
     event(5, "command", { line: "cat /etc/shadow" }),
     event(6, "detection", { rule_id: "CRED-1", technique_id: "T1003", event_seq: 5 }),
     event(7, "haunt_level", { level: 1, previous: 0 }),
-    event(8, "haunt_event", { template_id: "whisper-in-motd", level: 1 }),
+    event(8, "haunt_event", { template_id: "L2-01", level: 2 }),
     event(9, "output", { stdout: "", stderr: "cat: /etc/shadow: Permission denied\n", exit_status: 1 }),
     event(10, "disconnect", { reason: "disconnect" }),
   ];
@@ -97,8 +97,87 @@ test("detections and haunt events are marked at the command that triggered them 
   await expect(second.getByTestId("mark-attack")).toHaveText("ATT&CK T1003 · rule CRED-1");
   await expect(second.getByTestId("mark-haunt")).toHaveText([
     "haunt level 0 → 1",
-    "haunt event · whisper-in-motd (level 1)",
+    "Command Echo: A file named after the attacker's last command appeared in their home directory. L2-01 · level 2",
   ]);
+  // The name and description come first; the ID is small text after them.
+  const event = second.getByTestId("mark-haunt").nth(1);
+  await expect(event.getByTestId("haunt-name")).toHaveText("Command Echo");
+  await expect(event.getByTestId("haunt-id")).toHaveText("L2-01 · level 2");
+});
+
+const ALL_TEMPLATES: [string, string, string][] = [
+  ["L1-01", "Unexpected File", "A file named .cache.old appeared in the current directory."],
+  ["L1-02", "Timestamp Anomaly", "A syslog entry dated minutes in the future showed up."],
+  [
+    "L1-03",
+    "Changing File Size",
+    "A file's size changed between two listings although nobody touched it.",
+  ],
+  [
+    "L2-01",
+    "Command Echo",
+    "A file named after the attacker's last command appeared in their home directory.",
+  ],
+  ["L2-02", "Identity Confusion", "whoami answered with a different username."],
+  [
+    "L2-05",
+    "Unexplained Response",
+    'A file named .still_here appeared, saying "You already looked here."',
+  ],
+  [
+    "L3-01",
+    "Prompt Mutation",
+    "The shell prompt showed still_here in place of the directory for a few commands.",
+  ],
+  ["L3-03", "Session Awareness", "A log file reported how long the attacker had been connected."],
+  ["L3-05", "Final Message", "A README.last file appeared with the system's final message."],
+];
+
+test("all 9 haunt templates are shown by name and description, with the ID in small text", async ({
+  page,
+}) => {
+  const events = ALL_TEMPLATES.flatMap(([id], i) => [
+    event(i * 2, "command", { line: `cmd${i}` }),
+    event(i * 2 + 1, "haunt_event", { template_id: id, level: Number(id[1]) }),
+  ]);
+  await installMockApi(page, setup({ events: { [SESSION_A]: events } }));
+  await page.goto(URL_A);
+
+  const marks = page.getByTestId("mark-haunt");
+  await expect(marks).toHaveCount(9);
+  for (const [i, [id, name, description]] of ALL_TEMPLATES.entries()) {
+    const mark = marks.nth(i);
+    await expect(mark.getByTestId("haunt-name")).toHaveText(name);
+    await expect(mark.getByTestId("haunt-description")).toHaveText(`: ${description}`);
+    await expect(mark.getByTestId("haunt-id")).toContainText(id);
+  }
+});
+
+test("an unknown haunt template shows only its ID", async ({ page }) => {
+  const events = [
+    event(0, "command", { line: "ls" }),
+    event(1, "haunt_event", { template_id: "L9-99", level: 3 }),
+  ];
+  await installMockApi(page, setup({ events: { [SESSION_A]: events } }));
+  await page.goto(URL_A);
+  const mark = page.getByTestId("mark-haunt");
+  await expect(mark.getByTestId("haunt-name")).toHaveText("Haunt event");
+  await expect(mark.getByTestId("haunt-description")).toHaveCount(0);
+  await expect(mark.getByTestId("haunt-id")).toHaveText("L9-99 · level 3");
+});
+
+test("the replay header draws the haunt level with the 0-3 indicator", async ({ page }) => {
+  await installMockApi(page, setup());
+  await page.goto(URL_A);
+  const meter = page.getByRole("img", { name: "Haunt level 1 of 3" });
+  await expect(meter).toBeVisible();
+  await expect(meter).toHaveAttribute("data-level", "1");
+});
+
+test("the header names the product", async ({ page }) => {
+  await installMockApi(page, setup());
+  await page.goto(URL_A);
+  await expect(page.getByRole("link", { name: "Haunted House Honeypot" })).toBeVisible();
 });
 
 test("a detection is attached by event_seq even if it is recorded later", async ({ page }) => {

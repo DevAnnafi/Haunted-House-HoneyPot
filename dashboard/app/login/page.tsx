@@ -47,7 +47,7 @@ export default function LoginPage() {
   return (
     <main className="grid min-h-screen place-items-center px-5">
       <form onSubmit={onSubmit} className="w-full max-w-sm" aria-labelledby="login-title">
-        <p className="mb-1 font-mono text-sm text-accent">haunted-house</p>
+        <p className="mb-1 font-mono text-sm text-accent">Haunted House Honeypot</p>
         <h1 id="login-title" className="mb-8 text-2xl font-medium">
           Sign in
         </h1>

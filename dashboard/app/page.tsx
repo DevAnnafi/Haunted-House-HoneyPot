@@ -7,7 +7,7 @@ import { HauntMeter } from "@/components/HauntMeter";
 import { LiveBadge, Shell } from "@/components/Shell";
 import { ApiError, getJson, seg } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { clampHaunt, formatTime, shortId } from "@/lib/format";
+import { clampHaunt, formatDuration, formatTime, shortId } from "@/lib/format";
 import { clean } from "@/lib/sanitize";
 import { applyEvent, type SessionMap } from "@/lib/sessions";
 import { useEventSource } from "@/lib/stream";
@@ -26,6 +26,7 @@ export default function OverviewPage() {
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
 
   const loadedIds = useRef<SessionMap>(sessions);
   loadedIds.current = sessions;
@@ -121,6 +122,17 @@ export default function OverviewPage() {
     }
   };
 
+  // Active sessions show a running duration, so tick once a second while any is open.
+  const anyActive = useMemo(
+    () => [...sessions.values()].some((s) => s.status === "active"),
+    [sessions],
+  );
+  useEffect(() => {
+    if (!anyActive) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [anyActive]);
+
   const rows = useMemo(
     () =>
       [...sessions.values()].sort(
@@ -152,13 +164,15 @@ export default function OverviewPage() {
         </p>
       ) : (
         <div className="overflow-x-auto rounded border border-line">
-          <table className="w-full min-w-[46rem] text-left text-sm" data-testid="sessions-table">
+          <table className="w-full min-w-[56rem] text-left text-sm" data-testid="sessions-table">
             <thead className="border-b border-line bg-panel text-xs text-mute">
               <tr>
                 <th className="px-3 py-2 font-normal">Session</th>
                 <th className="px-3 py-2 font-normal">Source IP</th>
                 <th className="px-3 py-2 font-normal">Username</th>
                 <th className="px-3 py-2 font-normal">Started (UTC)</th>
+                <th className="px-3 py-2 font-normal">Duration</th>
+                <th className="px-3 py-2 font-normal">Ended</th>
                 <th className="px-3 py-2 text-right font-normal">Commands</th>
                 <th className="px-3 py-2 font-normal">Haunt</th>
                 <th className="px-3 py-2 text-right font-normal">Detections</th>
@@ -193,6 +207,12 @@ export default function OverviewPage() {
                   <td className="px-3 py-2 font-mono">{clean(s.client_ip)}</td>
                   <td className="px-3 py-2 font-mono">{clean(s.username) || "-"}</td>
                   <td className="px-3 py-2 font-mono text-mute">{formatTime(s.started_at)}</td>
+                  <td className="px-3 py-2 font-mono" data-testid="duration">
+                    {formatDuration(s.started_at, s.status === "active" ? null : s.ended_at, now)}
+                  </td>
+                  <td className="px-3 py-2 font-mono" data-testid="ended">
+                    {s.status === "active" ? "active" : clean(s.end_reason) || "ended"}
+                  </td>
                   <td className="px-3 py-2 text-right font-mono" data-testid="command-count">
                     {s.command_count}
                   </td>

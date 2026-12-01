@@ -3,6 +3,7 @@
 import type { ReactNode } from "react";
 import { getJson, seg } from "@/lib/api";
 import { formatClock } from "@/lib/format";
+import { hauntTemplate } from "@/lib/haunt";
 import { clean } from "@/lib/sanitize";
 import { buildTimeline, num, str, type Note, type Turn } from "@/lib/timeline";
 import type { SessionEvent } from "@/lib/types";
@@ -48,6 +49,31 @@ function Mark({ kind, children }: { kind: "attack" | "haunt"; children: ReactNod
   );
 }
 
+/** A haunt event in plain words: the template name and one line, with the ID in small text. */
+function HauntEventText({ event }: { event: SessionEvent }) {
+  const id = clean(str(event.payload, "template_id"));
+  const info = hauntTemplate(id);
+  const level = num(event.payload, "level");
+  return (
+    <>
+      {info ? (
+        <>
+          <span data-testid="haunt-name" className="font-medium">
+            {info.name}
+          </span>
+          <span data-testid="haunt-description">: {info.description}</span>
+        </>
+      ) : (
+        <span data-testid="haunt-name">Haunt event</span>
+      )}{" "}
+      <small data-testid="haunt-id" className="text-[10px] text-mute">
+        {id || "unknown"}
+        {level !== null && ` · level ${level}`}
+      </small>
+    </>
+  );
+}
+
 function PlainMarks({ turn }: { turn: Turn }) {
   return (
     <>
@@ -65,8 +91,7 @@ function PlainMarks({ turn }: { turn: Turn }) {
       ))}
       {turn.hauntEvents.map((h) => (
         <Mark key={h.seq} kind="haunt">
-          haunt event · {clean(str(h.payload, "template_id")) || "unknown"}
-          {num(h.payload, "level") !== null && ` (level ${num(h.payload, "level")})`}
+          <HauntEventText event={h} />
         </Mark>
       ))}
     </>
@@ -147,8 +172,11 @@ function describeNote(event: SessionEvent): string {
       return `ATT&CK ${clean(str(p, "technique_id"))} · rule ${clean(str(p, "rule_id"))}`;
     case "haunt_level":
       return `haunt level ${num(p, "previous") ?? "?"} → ${num(p, "level") ?? "?"}`;
-    case "haunt_event":
-      return `haunt event · ${clean(str(p, "template_id"))}`;
+    case "haunt_event": {
+      const id = clean(str(p, "template_id"));
+      const info = hauntTemplate(id);
+      return info ? `${info.name}: ${info.description} (${id})` : `haunt event · ${id}`;
+    }
     default:
       return clean(event.event_type);
   }

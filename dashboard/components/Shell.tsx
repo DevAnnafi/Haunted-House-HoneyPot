@@ -55,7 +55,7 @@ export function Shell({ children, right }: { children: ReactNode; right?: ReactN
       <header className="flex items-center justify-between gap-4 border-b border-line py-4">
         <div className="flex items-center gap-8">
           <Link href="/" className="font-mono text-sm tracking-wide text-accent">
-            haunted-house
+            Haunted House Honeypot
           </Link>
           <nav className="flex gap-5 text-sm" aria-label="Main">
             {NAV.map((item) => {
