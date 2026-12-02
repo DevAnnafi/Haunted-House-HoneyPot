@@ -430,3 +430,41 @@ Caught up after being about a day behind: the entry point, Docker, and the VFS r
 ### Status
 
 The honeypot is live, recording real traffic under the provider's approval. The haunt engine is complete and tested, but not deployed yet. Five days left: tagger, dashboard, and the video.
+
+# Devlog — November 30 – December 2, 2026
+
+### Completed
+
+- **ATT&CK tagger (R5.5–R5.7)** (me, with Kiro's tests): 17 rules from `design.md` §3.10 tag each command line, and authentication is tagged in the SSH server (AUTH-BRUTE on the 3rd failure in a connection, AUTH-VALID only for a listed weak credential, never for the demo login). Each detection is recorded as an event pointing at the command that triggered it, and written to the `detections` table in the same transaction.
+- **Haunt engine deployed to production**, and checked against a real session: the level rose to 2, an event fired, every command was tagged correctly, and the session closed cleanly.
+- **Dashboard API** (Kiro, reviewed by me): login with Argon2id and rate limiting, sessions, events, detections, a live Server-Sent Events stream with `Last-Event-ID` resume, and admin-only delete with a CSRF token. Each request runs as the database role matching the user's role.
+- **Dashboard frontend** (Kiro): a live overview, a terminal-style session replay with detections and hauntings marked at the commands that caused them, a detections page, and plain-language descriptions of every haunting. 72 Playwright tests, including a stored-XSS test.
+- **Dashboard deployment:** `kiroween.annafiislam.com`, with a Let's Encrypt certificate obtained on the first try, behind Caddy with HSTS and a Content Security Policy.
+- **Verified on the real server, after a reboot:** both firewall units ran before Docker; the honeypot's egress checks (9) and privilege checks (17); the API's isolation checks (all `OK`); and the API (21) and Caddy (9) privilege checks.
+
+### Design decisions
+
+- **Public dashboard behind a login,** instead of VPN-only. Judges need to reach it from their own machines within days. ADR-0003 and ADR-0005 are amended with the new network design and its risks.
+- **Kept every promise made to the provider,** even after they said they don't pre-approve application changes: no outbound traffic from the honeypot or the API, and the honeypot data and server deleted after Jan 31, 2027.
+- **The API runs as one process,** because logins and rate limits live in memory. It is checked on every deployment.
+- **The API trusts `X-Forwarded-For` only from Caddy's fixed address.** Otherwise every request would come from Caddy and the per-IP login limit would apply to everyone at once, or attackers could forge the header to dodge it.
+- **Live command counts and haunt levels come from the events table,** with no change to the honeypot: the judge role can already read events.
+- **Accepted `script-src 'unsafe-inline'` for now.** The real protection against XSS is that attacker text is never rendered as HTML, and the tests prove it. Hashing the inline scripts into the CSP is the planned fix.
+
+### Lessons and surprises
+
+- **Docker's `internal: true` doesn't protect the host.** Kiro found that the API container could still reach services on the server itself through its network's bridge address. A second boot-time, fail-closed firewall fixed it, and every one of those connections now times out.
+- **A real bot exposed a gap in my brute-force rule.** It tried one password per connection and reconnected each time, so per-connection counting never fires. The rate limiter still blocked it after 10 connections a minute, but detection should count per IP.
+- **A domain's CAA record limits who can issue certificates for its subdomains too.** I checked before deploying, so Let's Encrypt worked the first time.
+- **WSL's `localhost` is not Windows' `localhost`,** and PowerShell 5.1 has no `&&`. Two small things that each cost a few minutes.
+- **Hauntings are easy to miss by design.** My first test session fired one event that only showed up with `ls -a`. The dashboard's plain-language descriptions make sure the defender never misses one.
+
+### Next steps
+
+1. The demo video, `docs/kiro-usage.md`, the README, and the Devpost submission (due Dec 4, 2:00 PM PT).
+2. After judging: `~` expansion and a `sudo` command in the shell, per-IP brute-force detection, and a hash-based CSP.
+3. End the project by Jan 31, 2027, then delete the raw data and destroy the server within 30 days.
+
+### Status
+
+Everything is built, deployed and verified: the honeypot with hauntings and ATT&CK tagging, and the live dashboard. What's left is presenting it.
