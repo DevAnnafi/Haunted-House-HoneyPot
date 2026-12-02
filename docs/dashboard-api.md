@@ -50,6 +50,9 @@ sure the proxy appends to (or replaces) `X-Forwarded-For` and is the only way to
 
 ## Run
 
+In production the API runs in a container behind Caddy (`Dockerfile.api`, `docker-compose.yml`,
+`docs/deployment.md` steps 14 to 19). The commands below are for local development.
+
 ```powershell
 python -m api serve --host 127.0.0.1 --port 8000
 ```

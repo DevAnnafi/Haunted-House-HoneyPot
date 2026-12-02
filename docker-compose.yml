@@ -1,11 +1,23 @@
-# Honeypot + PostgreSQL (T9.1; ADR-0003, ADR-0004).
-# The dashboard API service is added in a later task.
+# Honeypot + PostgreSQL (T9.1; ADR-0003, ADR-0004), and the dashboard: API + Caddy (T6.5).
+#
+# The honeypot and postgres start with a plain `docker compose up -d`. The dashboard
+# services (api, caddy) are in the "dashboard" profile, so they start only when asked for
+# (`docker compose --profile dashboard up -d`) and a host without api.env still works.
 #
 # Secrets are never written here:
 #   .env          honeypot settings and secrets       (see .env.example)
 #   postgres.env  PostgreSQL superuser password only  (see postgres.env.example)
-# They are separate files so the honeypot container never receives the database
-# superuser password (ADR-0003: each service gets only its own secrets).
+#   api.env       dashboard database URLs only        (see api.env.example)
+# They are separate files so no container receives another service's secrets (ADR-0003).
+#
+# Networks (who can talk to whom):
+#   honeypot_net  honeypot only; published SSH port; egress blocked by the host firewall
+#   db_net        honeypot <-> postgres; internal
+#   dashboard_net api <-> postgres; internal (the honeypot is NOT on it)
+#   web_net       caddy <-> api; internal; fixed subnet and fixed Caddy address
+#   edge_net      caddy only; the only network with a route to the internet (ACME, clients)
+# The api is on internal networks only, so it has no route to the internet, the host or
+# the honeypot.
 
 name: haunted-house-honeypot
 
@@ -79,7 +91,8 @@ services:
       - postgres_data:/var/lib/postgresql/data
     # No "ports:" on purpose. PostgreSQL is reachable only on db_net (ADR-0004).
     networks:
-      - db_net
+      - db_net # the honeypot
+      - dashboard_net # the dashboard API
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d honeypot"]
       interval: 5s
@@ -89,6 +102,88 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+
+  # Dashboard API + the static frontend it serves (Dockerfile.api). One process, no
+  # published port. Reached only by Caddy, over web_net.
+  api:
+    profiles: [dashboard]
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: haunted-house-api:local
+    # DASHBOARD_ADMIN_DATABASE_URL and DASHBOARD_JUDGE_DATABASE_URL only (api.env.example).
+    env_file: api.env
+    environment:
+      # Only Caddy may set the client address through X-Forwarded-For (login rate limiting
+      # uses it). Must equal Caddy's fixed address on web_net below.
+      DASHBOARD_TRUSTED_PROXIES: "172.30.251.10"
+    # Both networks are "internal: true": no route to the internet, the host or the
+    # honeypot. There is deliberately no network from the honeypot's side.
+    networks:
+      - dashboard_net # postgres
+      - web_net # caddy
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      # Plain HTTP to itself; urlopen raises (exit 1) on any non-2xx answer.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/login/', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+
+  # TLS termination and the public entry point for the dashboard. Certificates (and the
+  # ACME account key) live in the caddy_data volume; losing it means re-issuing, and Let's
+  # Encrypt rate-limits that.
+  caddy:
+    profiles: [dashboard]
+    # Pinned to the version tested (caddy validate, proxy and headers). Update deliberately.
+    image: caddy:2.11.9-alpine
+    ports:
+      # Port 80 is for the ACME HTTP-01 challenge and the redirect to HTTPS.
+      - "80:80"
+      - "443:443"
+    volumes:
+      - type: bind
+        source: ./Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+      - caddy_data:/data
+    networks:
+      web_net:
+        ipv4_address: 172.30.251.10 # fixed; also in the api's DASHBOARD_TRUSTED_PROXIES
+      edge_net: {}
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+      - /config:size=4m,mode=0700 # Caddy's autosaved config; not worth keeping
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE # ports 80 and 443
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 256m
 
 networks:
   honeypot_net:
@@ -107,6 +202,31 @@ networks:
   db_net:
     driver: bridge
     internal: true # no route to the host or the internet
+  dashboard_net:
+    driver: bridge
+    driver_opts:
+      # Fixed so scripts/api-isolation-firewall.sh can match the bridge (see web_net). Keep in
+      # sync with DASHBOARD_BRIDGE_IFACE in that script. At most 15 characters.
+      com.docker.network.bridge.name: dashboard0
+    internal: true # no route to the internet or other networks; postgres and the api only
+  web_net:
+    driver: bridge
+    driver_opts:
+      # Fixed so scripts/api-isolation-firewall.sh can drop this bridge's traffic to the host.
+      # internal: true stops routing, but the bridge still has an address on the host. Keep
+      # in sync with WEB_BRIDGE_IFACE in that script. At most 15 characters.
+      com.docker.network.bridge.name: webnet0
+    internal: true # no route to the internet or other networks; caddy and the api only
+    ipam:
+      config:
+        # Fixed so Caddy has a fixed address (api DASHBOARD_TRUSTED_PROXIES). Must not
+        # overlap honeypot_net (172.30.250.0/24). If it clashes with a network on your
+        # host, pick another unused private range and change it here, in Caddy's
+        # ipv4_address and in DASHBOARD_TRUSTED_PROXIES.
+        - subnet: 172.30.251.0/24
+  edge_net:
+    driver: bridge # the only network that can reach the internet (Caddy: ACME and clients)
 
 volumes:
   postgres_data:
+  caddy_data:

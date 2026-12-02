@@ -36,3 +36,16 @@ need no database. The real API is tested by `tests/test_api.py`.
   2000 characters and `GET /api/sessions/{id}/events/{seq}` returns the full event.
 - Passwords and password fingerprints are never displayed.
 - The CSRF token is read from `GET /api/me` and kept in memory only.
+
+## Content-Security-Policy
+
+Caddy sends the policy (Caddyfile, the only place it is defined). `scripts/serve-static.mjs`
+reads it from there, so every Playwright test runs under the production policy, and
+`e2e/csp.spec.ts` fails if a page raises a violation. `script-src` needs `'unsafe-inline'`
+because Next.js's static export puts its bootstrap in inline `<script>` tags and a static file
+cannot carry a per-request nonce. Everything else is limited to this origin.
+
+## Container
+
+`Dockerfile.api` compiles this project with Node in a first stage and copies only `out/` into
+the Python runtime image, which has no Node. See `docs/deployment.md` steps 14 to 19.

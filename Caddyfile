@@ -1,0 +1,41 @@
+# Caddy: TLS and the public entry point for the dashboard (docker-compose.yml, "caddy").
+# Mounted read-only at /etc/caddy/Caddyfile. Validate with:
+#   docker run --rm -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine \
+#     caddy validate --config /etc/caddy/Caddyfile
+{
+	# Let's Encrypt production only. Caddy would otherwise also try ZeroSSL as a fallback,
+	# and the domain's CAA record does not allow it, so that attempt could only fail.
+	acme_ca https://acme-v02.api.letsencrypt.org/directory
+	# Contact address for the ACME account (expiry and policy notices).
+	email ai2930@nyu.edu
+	# No HTTP/3: it needs UDP 443, which is neither published nor open in the Cloud
+	# Firewall, so advertising it (Alt-Svc) would only make browsers try and fall back.
+	servers {
+		protocols h1 h2
+	}
+}
+
+kiroween.annafiislam.com {
+	# Security headers on every response, including the proxied API and the static site.
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		# As strict as Next.js's static export allows:
+		#  - script-src needs 'unsafe-inline': the export puts its bootstrap and page data
+		#    in inline <script> tags, and a static file cannot carry a per-request nonce.
+		#    (Hashes would be tighter but change with every build.) Everything else is
+		#    locked to this origin. No inline styles, no eval, no frames, no plugins.
+		#  - connect-src 'self' covers fetch and the EventSource stream.
+		# dashboard/scripts/serve-static.mjs reads this line, so the Playwright tests run
+		# under exactly this policy (dashboard/e2e/csp.spec.ts).
+		Content-Security-Policy "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
+		-Server
+	}
+
+	# api is the compose service name; web_net is internal, so this is the only way in.
+	# flush_interval -1: send Server-Sent Events (/api/stream) as they are produced.
+	reverse_proxy api:8000 {
+		flush_interval -1
+	}
+}

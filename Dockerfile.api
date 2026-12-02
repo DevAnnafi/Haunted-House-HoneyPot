@@ -1,0 +1,65 @@
+# Dashboard API image (ADR-0003, ADR-0005): the FastAPI service plus the Next.js static
+# export it serves. Two stages: Node compiles the frontend, the Python runtime image never
+# contains Node, npm or the frontend sources.
+#
+#   docker compose --profile dashboard build api
+#
+# Build context is the repository root. The ignore file for this build is
+# Dockerfile.api.dockerignore (an allow-list), not .dockerignore, which belongs to the
+# honeypot image.
+
+# ---- Stage 1: compile the static export -------------------------------------------------
+FROM node:26-slim AS dashboard
+
+ENV NEXT_TELEMETRY_DISABLED=1 \
+    npm_config_update_notifier=false \
+    npm_config_fund=false \
+    npm_config_audit=false
+
+WORKDIR /build
+
+# Dependencies first so this layer is cached until the lock file changes. npm ci installs
+# exactly what package-lock.json says, and --ignore-scripts stops dependencies from running
+# install scripts during the build.
+COPY dashboard/package.json dashboard/package-lock.json ./
+RUN npm ci --ignore-scripts
+
+COPY dashboard/ ./
+# `next build` with output: "export" writes the static site to /build/out.
+RUN npm run build
+
+# ---- Stage 2: Python runtime -------------------------------------------------------------
+# Same pinned base as the honeypot image (Dockerfile).
+FROM python:3.15.2-slim
+
+# No .pyc files (the root filesystem is read-only at runtime), unbuffered logs, no pip cache
+# or version-check network call.
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Unprivileged user with a fixed UID/GID (the honeypot uses 10001). No login shell, no home.
+RUN groupadd --system --gid 10002 dashboard \
+    && useradd --system --uid 10002 --gid dashboard \
+        --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin dashboard
+
+WORKDIR /app
+
+COPY requirements-api.txt ./
+RUN pip install -r requirements-api.txt
+
+# Application code and the compiled frontend only. Owned by root and not writable by the
+# dashboard user. api/app.py serves /app/dashboard/out at "/".
+COPY --chown=root:root --chmod=u=rwX,go=rX api/ ./api/
+COPY --from=dashboard --chown=root:root --chmod=u=rwX,go=rX /build/out ./dashboard/out
+
+USER dashboard:dashboard
+
+EXPOSE 8000
+
+# Exactly one uvicorn process: login sessions and the login rate limiter live in this
+# process's memory, so a second worker would break both (docs/dashboard-api.md). Never add
+# --workers. 0.0.0.0 is the container's own address; the compose file keeps it off every
+# network that has a route out, and publishes no port.
+CMD ["python", "-m", "api", "serve", "--host", "0.0.0.0", "--port", "8000"]

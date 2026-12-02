@@ -1,0 +1,24 @@
+# Build-context filter for Dockerfile.api (BuildKit reads <Dockerfile>.dockerignore).
+# An allow-list: nothing enters the build unless it is listed, so secrets (.env files,
+# host keys) cannot leak in by accident.
+*
+
+# Python service
+!api/
+!requirements-api.txt
+
+# Frontend sources and lock file
+!dashboard/
+
+# Never from the dashboard directory: installed or generated output, and test artefacts.
+dashboard/node_modules
+dashboard/.next
+dashboard/out
+dashboard/test-results
+dashboard/playwright-report
+dashboard/*.tsbuildinfo
+dashboard/next-env.d.ts
+
+# Caches anywhere under the allowed directories
+**/__pycache__
+**/*.py[cod]

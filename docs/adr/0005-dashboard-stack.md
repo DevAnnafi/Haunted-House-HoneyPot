@@ -87,3 +87,5 @@ reconnection with `Last-Event-ID` covers R6.13.
 - [ ] A judge session cannot delete recordings or change configuration (R6.16).
 - [ ] A stored XSS payload in a recorded command renders as text and never executes (R6.9).
 - [ ] The frontend builds as a static export and is served without a Node.js server.
+
+Caddy only handles HTTPS, so there's still no Node server running, and the API runs as one process. It covers the security headers and records unsafe-inline as an accepted risk, with the plan to fix it after the deadline. It also corrects the original ADR's claim that event types would be shared as Pydantic models: they're dataclasses.

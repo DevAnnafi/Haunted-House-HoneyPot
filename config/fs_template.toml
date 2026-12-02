@@ -696,7 +696,7 @@ owner = "root"
 group = "shadow"
 mtime = "2026-05-07T10:12:02Z"
 content = '''
-root:$y$j9T$FAKEsaltFAKEsalt0000$FAKEhashFAKEhashFAKEhashFAKEhashFAKEhash0:20525:0:99999:7:::
+root:$y$j9T$Lf7uHrUdB1yP1Gj2MdUPZp$XADehe4w1dfM8.Jbj7ILYG6iiHYY0zIkYIxkpn5iDT6:20525:0:99999:7:::
 daemon:*:20161:0:99999:7:::
 bin:*:20161:0:99999:7:::
 sys:*:20161:0:99999:7:::
@@ -719,7 +719,7 @@ systemd-timesync:!*:20161::::::
 messagebus:!:20161::::::
 syslog:!:20161::::::
 sshd:!:20161::::::
-deploy:$y$j9T$FAKEsaltFAKEsalt1111$FAKEhashFAKEhashFAKEhashFAKEhashFAKEhash1:20580:0:99999:7:::
+deploy:$y$j9T$jy2dsQIp/.dCJ1XFv4aIIc$fTqoARSMdVa5N9f0YzJ9CtHvnCE.W2EZlgrrlsE/Ayb:20580:0:99999:7:::
 '''
 
 [[node]]

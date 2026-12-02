@@ -83,3 +83,5 @@ The separation is only real if it is enforced, so the following are part of this
 - [ ] From inside the honeypot container, outbound connections other than PostgreSQL and the LLM API fail.
 - [ ] The honeypot's environment contains no dashboard secrets.
 - [ ] Killing the honeypot process leaves the dashboard running and serving recorded sessions.
+
+The dashboard is now public behind a login, and Caddy is a fourth container. It has a table of all five networks, showing who's on each and what can reach what. It explains why the honeypot still can't reach the dashboard, why the API has no internet access and can't reach the host (Kiro's firewall finding), and why Caddy has outbound access for Let's Encrypt. It also lists the new risks, like attacks on the login page and the hostname showing up in Certificate Transparency logs, along with their mitigations.

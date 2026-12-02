@@ -1,4 +1,4 @@
-﻿# Implementation Plan: Haunted House Honeypot
+# Implementation Plan: Haunted House Honeypot
 
 ## Overview
 
@@ -301,7 +301,7 @@ Implement `GET /api/stream` in `api/`. One dedicated connection runs `LISTEN hon
 Satisfies: R6.3, R6.12, R6.13.
 
 ### T6.5 — Frontend: Next.js project setup, login page, and static serving [kiro]
-**Status:** Partial. `api/__main__.py` exists with the Windows selector-loop guard and `python -m api serve`. The Next.js project, login page and static serving from `dashboard/out/` are not started.
+**Status:** Done 2026-12-01. The Next.js project, login page and static serving from `dashboard/out/` exist (`dashboard/`, `api/app.py`). `python -m api serve` runs on the selector loop on Windows (uvicorn ignores the loop policy). Deployment: `Dockerfile.api`, the `api` and `caddy` services (profile `dashboard`) in `docker-compose.yml`, `Caddyfile`, `scripts/api-isolation-firewall.sh` and `docs/deployment.md` steps 14 to 19.
 Scaffold `dashboard/` with Next.js + TypeScript + Tailwind CSS as a static export. Implement the login page. Configure all attacker-supplied and LLM-generated text to render as plain text (never `dangerouslySetInnerHTML`). Configure the FastAPI app to serve the Next.js static export from `dashboard/out/` so a single `api/__main__.py` entry point starts both the API and the frontend. Implement `api/__main__.py` with the Windows selector event loop policy applied before startup.
 Satisfies: R6.1, R6.9, tech.md platform notes.
 
